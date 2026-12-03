@@ -15,7 +15,7 @@ misc=lua/rvm/machine/amstradcpc/devices/misc
 rm -rf "$stage"
 mkdir -p "$stage/$misc/m4" "$top/dist"
 gcc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -shared -fPIC -fvisibility=hidden \
-    -o "$build/m4rvm.so" "$top/src/m4rvm.c" -ldl
+    -o "$build/m4rvm.so" "$top/src/m4rvm.c" -ldl -lpthread
 cp -r "$top/lua/rvm" "$stage/lua/"
 cp "$build/m4rvm.so" "$stage/$misc/m4/m4rvm.so"
 cp "$rom" "$stage/$misc/m4/M4ROM.ROM"

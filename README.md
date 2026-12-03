@@ -157,9 +157,20 @@ When RVM saves a session, the addon stores the board's state in the device entry
 
 **Network:** `|NETSTAT`, `|NETSET`, `|HTTPGET` and C_GETNETWORK, through the PC's internet connection (see Options panel).
 
+**`|HTTPMEM`:** `|HTTPMEM,"example.com",&4000,2000` downloads up to 2000 bytes into CPC memory at &4000. The PC fetches the page (C_HTTPGETMEM) and the ROM copies it in chunks with C_COPYBUF.
+
+**Sockets:** the M4 network API (C_NETSOCKET, C_NETCONNECT, C_NETSEND, C_NETRECV, C_NETCLOSE, C_NETHOSTIP, C_NETBIND, C_NETLISTEN and C_NETACCEPT) is mapped to real TCP sockets on the PC.
+
+- Up to 4 sockets at a time, as on the real board. Socket 0 in the table is used for DNS answers.
+- The socket table at &FE00 (status, bytes waiting, IP and port) is kept up to date while a program waits in a loop. It is refreshed before every M4 command and at most once per millisecond from the CPC's I/O activity, so busy-wait loops like Duke's examples see changes without extra commands.
+- `C_NETHOSTIP` resolves names in the background. Status 5 means busy, and the IP appears in socket 0 when it is ready.
+- `C_NETACCEPT` puts the incoming connection in the listening socket's slot, as the M4 firmware does.
+- Turning WiFi off in the Options panel, resetting the CPC, or loading a snapshot closes every socket.
+- Duke's `tcpc.bin` (client) and `tcpserv.bin` (server, port 4660) from the M4 examples work. The CPC can talk to programs on the PC through 127.0.0.1.
+
 ## Not emulated yet
 
-- **Sockets and `|HTTPMEM`.** The socket API (C_NETSOCKET, C_NETCONNECT, and so on) and downloads into memory are not emulated.
+- **UDP sockets.** Every socket is TCP, whatever type the program asks for.
 - **X-Mem at the same time.** RVM's X-Mem maps its own ROMs over upper ROM 6, so the M4 disappears while an X-Mem is attached. Use one or the other.
 - **`.dsk` images on the SD card.** You cannot `|CD` into a `.dsk`, and there is no `C_READSECTOR`.
 - `|ROMUP`/`|ROMSET`, which write `m4/romslots.bin`, `|SNA` and the M4 web UI.
@@ -168,7 +179,7 @@ When RVM saves a session, the addon stores the board's state in the device entry
 
 ## Test
 
-`test/harness.c` loads the native library with a fake RVM machine and sends the same port sequences the ROM sends. It checks mapping, listings, open/read/write, `cd`, the network commands and changing the SD folder. The `|HTTPGET` test downloads example.com, so it needs an internet connection.
+`test/harness.c` loads the native library with a fake RVM machine and sends the same port sequences the ROM sends. It checks mapping, listings, open/read/write, `cd`, the network commands, sockets (client, refused connect, server with bind/listen/accept, the 4-socket limit, DNS) and `|HTTPMEM`, and changing the SD folder. The socket tests use local TCP servers on 127.0.0.1. The `|HTTPGET`, `|HTTPMEM` and DNS tests use example.com, so they need an internet connection.
 
 The SD folder must contain `HELLO.TXT` (6 bytes), `NOTEPAD.BIN`, `A long file name.txt` and a `GAMES` folder.
 
@@ -182,7 +193,7 @@ harness.exe build\m4rvm.dll M4ROM.ROM <sd folder>
 Linux (on a case-sensitive file system this also tests that CPC names match host names regardless of case):
 
 ```
-gcc -shared -fPIC -fvisibility=hidden -o m4rvm.so src/m4rvm.c -ldl
-gcc -o harness test/harness.c -ldl
+gcc -shared -fPIC -fvisibility=hidden -o m4rvm.so src/m4rvm.c -ldl -lpthread
+gcc -o harness test/harness.c -ldl -lpthread
 ./harness ./m4rvm.so M4ROM.ROM <sd folder>
 ```

@@ -4,6 +4,12 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+typedef SOCKET tsock;
+#define tclose closesocket
+#define sleep_ms(n) Sleep(n)
 #define LIB_OPEN(p) ((void *)LoadLibraryA(p))
 #define LIB_SYM(h, n) ((void *)GetProcAddress((HMODULE)(h), n))
 #define PSEP "\\"
@@ -14,6 +20,12 @@ static int file_exists(const char *f) { return GetFileAttributesA(f) != INVALID_
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+typedef int tsock;
+#define tclose close
+#define sleep_ms(n) usleep((n) * 1000)
 #define LIB_OPEN(p) dlopen(p, RTLD_NOW)
 #define LIB_SYM(h, n) dlsym(h, n)
 #define PSEP "/"
@@ -56,6 +68,65 @@ static void sendcmd(u16 cmd, const void *data, int n) {
 }
 static const char *rstr(u16 a) { static char b[600]; int i = 0; while (i < 599 && rd(a + i)) { b[i] = rd(a + i); i++; } b[i] = 0; return b; }
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL: " __VA_ARGS__); printf("\n"); } else { printf("ok:   " __VA_ARGS__); printf("\n"); } } while (0)
+
+/* ---- sockets: the socket table, and the other end of the connections */
+static u16 rd16(u16 a) { return (u16)(rd(a) | rd((u16)(a + 1)) << 8); }
+static u16 SI; /* socket table address, from &FF06 */
+static u8 st_of(int s) { return rd((u16)(SI + s * 16)); }
+static u16 rx_of(int s) { return rd16((u16)(SI + s * 16 + 2)); }
+/* Wait the way CPC programs do: read the table while the firmware keeps making OUTs */
+static u8 wait_status(int s, u8 busy, int ms) {
+  for (int i = 0; i < ms && st_of(s) == busy; i++) { ZOUT(0x7F00, 0x8C); sleep_ms(1); }
+  return st_of(s);
+}
+static u16 wait_rx(int s, u16 want, int ms) {
+  for (int i = 0; i < ms && rx_of(s) < want; i++) { ZOUT(0x7F00, 0x8C); sleep_ms(1); }
+  return rx_of(s);
+}
+static int new_socket(void) { u8 d[] = {0, 0, 6}; sendcmd(0x4331, d, 3); return rd(0xE803); }
+static void close_socket(int s) { u8 d[] = {(u8)s}; sendcmd(0x4333, d, 1); }
+static void cmd_ip_port(u16 cmd, int s, u8 a, u8 b, u8 c, u8 d4, u16 port) {
+  u8 d[7] = {(u8)s, d4, c, b, a, (u8)port, (u8)(port >> 8)}; /* address as a little-endian number */
+  sendcmd(cmd, d, 7);
+}
+static void net_send(int s, const char *txt) {
+  u8 d[300]; u16 n = (u16)strlen(txt);
+  d[0] = (u8)s; d[1] = (u8)n; d[2] = (u8)(n >> 8); memcpy(d + 3, txt, n);
+  sendcmd(0x4334, d, 3 + n);
+}
+static const char *net_recv(int s, u16 want) {
+  static char b[300];
+  u8 d[] = {(u8)s, (u8)want, (u8)(want >> 8)};
+  sendcmd(0x4335, d, 3);
+  u16 n = rd16(0xE804);
+  for (int i = 0; i < n && i < 299; i++) b[i] = (char)rd((u16)(0xE806 + i));
+  b[n < 299 ? n : 299] = 0;
+  return b;
+}
+static tsock tcp_listen(u16 *port) {
+  tsock s = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(0x7F000001);
+  bind(s, (struct sockaddr *)&a, sizeof a);
+  listen(s, 4);
+  socklen_t l = sizeof a;
+  getsockname(s, (struct sockaddr *)&a, &l);
+  *port = ntohs(a.sin_port);
+  return s;
+}
+static tsock tcp_connect(u16 port) {
+  tsock s = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(0x7F000001);
+  a.sin_port = htons(port);
+  connect(s, (struct sockaddr *)&a, sizeof a);
+  return s;
+}
+static u16 free_port(void) { u16 p; tsock s = tcp_listen(&p); tclose(s); return p; }
 
 int main(int argc, char **argv) {
   const char *dll = argv[1], *rom = argv[2], *sd = argv[3];
@@ -236,6 +307,115 @@ int main(int argc, char **argv) {
     { u8 d[] = {rd(0xE803)}; sendcmd(0x4304, d, 1); }
     RM_FILE(f); RM_DIR(sd2);
     setSd(ctx, sd);
+  }
+
+  /* ---- sockets */
+#ifdef _WIN32
+  { WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd); }
+#endif
+  setNet(ctx, 1, "CPC", "", "");
+  SI = rd16(0xFF06);
+  CHECK(SI == 0xFE00, "socket table at &%04X", SI);
+  {
+    /* client: connect, send, receive, the other side closes */
+    u16 lport;
+    tsock srv = tcp_listen(&lport);
+    int s = new_socket();
+    CHECK(s >= 1 && s <= 4, "NETSOCKET -> socket %d", s);
+    cmd_ip_port(0x4332, s, 127, 0, 0, 1, lport);
+    CHECK(rd(0xE803) == 0, "NETCONNECT 127.0.0.1:%u", lport);
+    tsock peer = accept(srv, NULL, NULL);
+    u8 st = wait_status(s, 1, 3000);
+    u16 base = (u16)(SI + s * 16);
+    CHECK(st == 0 && rd(base + 7) == 127 && rd(base + 4) == 1 && rd16(base + 8) == lport,
+          "connected (status %d), table shows %d.%d.%d.%d:%u", st, rd(base + 7), rd(base + 6), rd(base + 5), rd(base + 4), rd16(base + 8));
+    net_send(s, "hello");
+    CHECK(rd(0xE803) == 0, "NETSEND 5 bytes");
+    char buf[64];
+    int got = recv(peer, buf, sizeof buf - 1, 0);
+    buf[got > 0 ? got : 0] = 0;
+    CHECK(!strcmp(buf, "hello"), "the server received '%s'", buf);
+    send(peer, "world!", 6, 0);
+    u16 w = wait_rx(s, 6, 3000);
+    CHECK(w == 6, "table shows %u bytes waiting", w);
+    const char *r = net_recv(s, 256);
+    CHECK(rd(0xE803) == 0 && rd16(0xE804) == 6 && !strcmp(r, "world!"), "NETRECV -> %u bytes '%s'", rd16(0xE804), r);
+    CHECK(rx_of(s) == 0, "nothing waiting after the read");
+    r = net_recv(s, 256);
+    CHECK(rd(0xE803) == 0 && rd16(0xE804) == 0, "NETRECV with nothing waiting -> 0 bytes, no error");
+    tclose(peer);
+    st = wait_status(s, 0, 3000);
+    CHECK(st == 3, "the server closed -> status %d", st);
+    close_socket(s);
+    CHECK(rd(0xE803) == 0 && st_of(s) == 0, "NETCLOSE");
+    tclose(srv);
+
+    /* a refused connection */
+    s = new_socket();
+    cmd_ip_port(0x4332, s, 127, 0, 0, 1, free_port());
+    st = wait_status(s, 1, 8000);
+    CHECK(st >= 0xF0, "connect to a closed port -> error status &%02X", st);
+    close_socket(s);
+
+    /* server: bind, listen, accept */
+    u16 sport = free_port();
+    s = new_socket();
+    cmd_ip_port(0x4338, s, 0, 0, 0, 0, sport);
+    CHECK(rd(0xE803) == 0, "NETBIND 0.0.0.0:%u", sport);
+    { u8 d[] = {(u8)s}; sendcmd(0x4339, d, 1); }
+    CHECK(rd(0xE803) == 0, "NETLISTEN");
+    { u8 d[] = {(u8)s}; sendcmd(0x433A, d, 1); }
+    CHECK(rd(0xE803) == 0 && st_of(s) == 4, "NETACCEPT -> status 4 (waiting)");
+    tsock cl = tcp_connect(sport);
+    st = wait_status(s, 4, 3000);
+    base = (u16)(SI + s * 16);
+    CHECK(st == 0 && rd(base + 7) == 127, "a client connected, from %d.%d.%d.%d", rd(base + 7), rd(base + 6), rd(base + 5), rd(base + 4));
+    send(cl, "ping", 4, 0);
+    wait_rx(s, 4, 3000);
+    r = net_recv(s, 100);
+    CHECK(!strcmp(r, "ping"), "server socket received '%s'", r);
+    net_send(s, "pong");
+    got = recv(cl, buf, sizeof buf - 1, 0);
+    buf[got > 0 ? got : 0] = 0;
+    CHECK(!strcmp(buf, "pong"), "the client received '%s'", buf);
+    close_socket(s);
+    tclose(cl);
+
+    /* four sockets, as on the board */
+    int ss[5], k;
+    for (k = 0; k < 5; k++) ss[k] = new_socket();
+    CHECK(ss[0] == 1 && ss[3] == 4 && ss[4] == 0xFF, "sockets 1..4, a fifth -> &FF");
+    for (k = 0; k < 4; k++) close_socket(ss[k]);
+
+    /* DNS: the result goes to entry 0 */
+    { u8 d[] = "localhost"; sendcmd(0x4336, d, sizeof d); }
+    CHECK(rd(0xE803) == 1, "NETHOSTIP localhost -> lookup started");
+    st = wait_status(0, 5, 5000);
+    CHECK(st == 0 && rd(SI + 7) == 127 && rd(SI + 4) == 1, "lookup -> %d.%d.%d.%d", rd(SI + 7), rd(SI + 6), rd(SI + 5), rd(SI + 4));
+    { u8 d[] = "example.com"; sendcmd(0x4336, d, sizeof d); }
+    st = wait_status(0, 5, 10000);
+    CHECK(st == 0 && rd(SI + 7) != 0, "lookup example.com -> %d.%d.%d.%d", rd(SI + 7), rd(SI + 6), rd(SI + 5), rd(SI + 4));
+    { u8 d[] = "no-such-host.invalid"; sendcmd(0x4336, d, sizeof d); }
+    st = wait_status(0, 5, 10000);
+    CHECK(st >= 0xF0, "lookup of a missing host -> error status &%02X", st);
+
+    /* |HTTPMEM: download into the board, read back with C_COPYBUF */
+    u8 hm[64];
+    hm[0] = 0x00; hm[1] = 0x10; /* up to 4K */
+    strcpy((char *)hm + 2, "example.com/");
+    sendcmd(0x4328, hm, 2 + (int)strlen("example.com/") + 1);
+    u16 hl = rd16(0xE803);
+    CHECK(hl > 100, "HTTPGETMEM example.com -> %u bytes", hl);
+    { u8 d[4] = {0, 0, 0x00, 0x02}; sendcmd(0x4329, d, 4); }
+    char head[16];
+    for (k = 0; k < 15; k++) head[k] = (char)(rd((u16)(0xE803 + k)) | 0x20);
+    head[15] = 0;
+    CHECK(!strncmp(head, "<!doctype html>", 15), "COPYBUF -> '%.15s...'", head);
+    hm[0] = 100; hm[1] = 0;
+    sendcmd(0x4328, hm, 2 + (int)strlen("example.com/") + 1);
+    CHECK(rd16(0xE803) == 100, "HTTPGETMEM with size 100 -> %u bytes", rd16(0xE803));
+    setNet(ctx, 0, "CPC", "", "");
+    CHECK(new_socket() == 0xFF, "no sockets with WiFi off");
   }
 
   /* ROMWRITE byte 1 of M4 ROM */

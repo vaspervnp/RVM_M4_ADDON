@@ -10,12 +10,19 @@
  *
  * The M4 ROM reads the board's replies from its own ROM space (response at &E800, config at
  * &F400), so the ROM image lives in a writable 16K buffer that the mapper points bank 3 at.
- * The SD card is a folder on the host. With WiFi on, |HTTPGET downloads through the host's
- * internet connection (WinINet on Windows, libcurl on Linux) and |NETSTAT reports connected;
- * sockets are not emulated.
+ * The SD card is a folder on the host. With WiFi on, the board uses the host's internet
+ * connection: |HTTPGET and |HTTPMEM download through WinINet (Windows) or libcurl (Linux),
+ * and the socket API (C_NETSOCKET ... C_NETACCEPT, C_NETHOSTIP) maps onto host TCP sockets.
+ *
+ * Sockets: as on the real board, socket 1..4 are TCP sockets and entry 0 of the socket table
+ * reports DNS lookups. The table (16 bytes per socket at &FE00 in the M4 ROM space) is what
+ * CPC programs poll while they wait, often without sending any command, so the board updates
+ * it on its own: from the Z80 OUT hook (the CPC firmware scans the keyboard with OUTs 50 times
+ * a second), at most once per millisecond, and before every command. DNS lookups run on a
+ * worker thread so a slow lookup does not freeze the emulator.
  *
  * Paths are UTF-8 everywhere in the board logic; the "host" section below is the only
- * platform-specific code (files, folders, HTTP, the host's IP address).
+ * platform-specific code (files, folders, sockets, HTTP, the host's IP address).
  */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -45,6 +52,12 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <poll.h>
+#include <pthread.h>
 #include <strings.h>
 #define EXPORT __attribute__((visibility("default")))
 #define SEP '/'
@@ -118,6 +131,16 @@ typedef struct {
 enum { D_EXISTING, D_ALWAYS, D_CREATE, D_NEW };
 
 typedef intptr_t hfile; /* 0 = no file */
+
+/* Where a download goes: a file (created when the first data arrives, or empty at the end),
+   or a memory buffer of 'cap' bytes (data beyond it is dropped) */
+typedef struct { const char *path; hfile f; u8 *mem; u32 cap; u32 total; int failed; } sink;
+static int sink_put(sink *k, const void *p, u32 n);
+static int sink_finish(sink *k);
+
+typedef intptr_t hsock; /* a host TCP socket */
+#define NO_SOCK ((hsock)-1)
+static void dns_work(void *job); /* runs a DNS lookup (on a worker thread) */
 
 /* The name as the CPC can show it: ASCII, each other character becomes '_' */
 static void to_cpc(const char *s, char *out, int n) {
@@ -301,11 +324,15 @@ static FILE *host_fopen(const char *p, const char *mode) {
   return _wfopen(w, m);
 }
 
-/* First non-loopback IPv4 address of the host, as stored bytes a.b.c.d */
 static int g_wsa;
-static u32 host_ipv4(void) {
+static int net_init(void) {
   if (!g_wsa) { WSADATA wd; g_wsa = WSAStartup(MAKEWORD(2, 2), &wd) == 0 ? 1 : -1; }
-  if (g_wsa < 0) return 0;
+  return g_wsa > 0;
+}
+
+/* First non-loopback IPv4 address of the host, as stored bytes a.b.c.d */
+static u32 host_ipv4(void) {
+  if (!net_init()) return 0;
   char host[256];
   if (gethostname(host, sizeof host)) return 0;
   struct addrinfo hints = {0}, *res = NULL, *a;
@@ -320,12 +347,11 @@ static u32 host_ipv4(void) {
   return ip;
 }
 
-/* Download http(s)://host:port/path into the file 'dst'. Returns NULL, or the error to show. */
-static const char *host_http_get(const char *host, int port, int secure, const char *path, const char *dst,
-                                 u32 *total, char *msg, int msgLen) {
+/* Download http(s)://host:port/path into 'k'. Returns NULL, or the error to show. */
+static const char *host_http_get(const char *host, int port, int secure, const char *path, sink *k,
+                                 char *msg, int msgLen) {
   DWORD status = 0, got, sl = sizeof status;
   const char *err = NULL;
-  *total = 0;
   HINTERNET inet = InternetOpenA("M4Board/2.0 (RetroVirtualMachine)", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
   HINTERNET con = NULL, req = NULL;
   DWORD timeout = 10000;
@@ -341,21 +367,54 @@ static const char *host_http_get(const char *host, int port, int secure, const c
     snprintf(msg, msgLen, "Server error %lu.", (unsigned long)status);
     err = msg;
   } else {
-    hfile f = hf_open(dst, 0, 1, D_CREATE, NULL);
-    if (!f) err = "Cannot create file.";
-    else {
-      u8 buf[16384];
-      while (InternetReadFile(req, buf, sizeof buf, &got) && got) {
-        hf_write(f, buf, got);
-        *total += got;
-      }
-      hf_close(f);
-    }
+    u8 buf[16384];
+    while (InternetReadFile(req, buf, sizeof buf, &got) && got)
+      if (!sink_put(k, buf, got)) break;
+    if (!sink_finish(k)) err = "Cannot create file.";
   }
   if (req) InternetCloseHandle(req);
   if (con) InternetCloseHandle(con);
   if (inet) InternetCloseHandle(inet);
   return err;
+}
+
+/* sockets */
+#define SOCK(s) ((SOCKET)(s))
+#define SEND_FLAGS 0
+#define MEMBAR() MemoryBarrier()
+static int ns_wouldblock(void) {
+  int e = WSAGetLastError();
+  return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS || e == WSAEALREADY;
+}
+static void ns_nonblock(hsock s) {
+  u_long one = 1;
+  ioctlsocket(SOCK(s), FIONBIO, &one);
+}
+static void ns_close(hsock s) { closesocket(SOCK(s)); }
+static u32 ns_pending(hsock s) {
+  u_long v = 0;
+  return ioctlsocket(SOCK(s), FIONREAD, &v) == 0 ? (u32)v : 0;
+}
+/* Readable / writable / failed, without waiting (a failed connect shows in the except set) */
+static void ns_poll(hsock s, int *rd, int *wr, int *ex) {
+  fd_set r, w, e;
+  struct timeval tv = {0, 0};
+  FD_ZERO(&r); FD_ZERO(&w); FD_ZERO(&e);
+  FD_SET(SOCK(s), &r); FD_SET(SOCK(s), &w); FD_SET(SOCK(s), &e);
+  *rd = *wr = *ex = 0;
+  if (select(0, &r, &w, &e, &tv) > 0) {
+    *rd = FD_ISSET(SOCK(s), &r) != 0;
+    *wr = FD_ISSET(SOCK(s), &w) != 0;
+    *ex = FD_ISSET(SOCK(s), &e) != 0;
+  }
+}
+static u64 now_ms(void) { return GetTickCount64(); }
+static DWORD WINAPI dns_thread(LPVOID p) { dns_work(p); return 0; }
+static int start_dns(void *job) {
+  HANDLE h = CreateThread(NULL, 0, dns_thread, job, 0, NULL);
+  if (!h) return 0;
+  CloseHandle(h);
+  return 1;
 }
 
 #else /* ------------------------------------------------------------ POSIX */
@@ -549,7 +608,7 @@ static int curl_load(void) {
   return g_curl.init != NULL;
 }
 
-typedef struct { void *curl; const char *dst; hfile f; u32 total; int failed; } download;
+typedef struct { void *curl; sink *k; } download;
 
 static size_t dl_write(char *p, size_t sz, size_t n, void *ud) {
   download *d = (download *)ud;
@@ -557,18 +616,14 @@ static size_t dl_write(char *p, size_t sz, size_t n, void *ud) {
   long code = 0;
   g_curl.getinfo(d->curl, CURLINFO_RESPONSE_CODE, &code);
   if (code >= 300) return len; /* body of a redirect or an error page: not saved */
-  if (!d->f && !(d->f = hf_open(d->dst, 0, 1, D_CREATE, NULL))) { d->failed = 1; return 0; }
-  if (!hf_write(d->f, p, (u32)len)) { d->failed = 1; return 0; }
-  d->total += (u32)len;
-  return len;
+  return sink_put(d->k, p, (u32)len) ? len : 0;
 }
 
-static const char *host_http_get(const char *host, int port, int secure, const char *path, const char *dst,
-                                 u32 *total, char *msg, int msgLen) {
-  *total = 0;
-  if (!curl_load()) return "HTTPGET needs libcurl on this PC.";
+static const char *host_http_get(const char *host, int port, int secure, const char *path, sink *k,
+                                 char *msg, int msgLen) {
+  if (!curl_load()) return "HTTP needs libcurl on this PC.";
   download d = {0};
-  d.dst = dst;
+  d.k = k;
   d.curl = g_curl.init();
   if (!d.curl) return "Could not connect to host.";
   char url[1400];
@@ -588,18 +643,182 @@ static const char *host_http_get(const char *host, int port, int secure, const c
   g_curl.getinfo(d.curl, CURLINFO_RESPONSE_CODE, &code);
   g_curl.cleanup(d.curl);
   const char *err = NULL;
-  if (d.failed) err = "Cannot create file.";
+  if (k->failed) err = "Cannot create file.";
   else if (rc != 0) err = "Could not connect to host.";
   else if (code >= 400) {
     snprintf(msg, msgLen, "Server error %ld.", code);
     err = msg;
-  } else if (!d.f && !(d.f = hf_open(dst, 0, 1, D_CREATE, NULL))) /* empty reply: still create the file */
-    err = "Cannot create file.";
-  if (d.f) hf_close(d.f);
-  *total = d.total;
+  }
+  if (!sink_finish(k) && !err) err = "Cannot create file."; /* an empty reply still creates the file */
   return err;
 }
+
+/* sockets */
+#define SOCK(s) ((int)(s))
+#define SEND_FLAGS MSG_NOSIGNAL
+#define MEMBAR() __sync_synchronize()
+static int net_init(void) { return 1; }
+static int ns_wouldblock(void) {
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS || errno == EALREADY || errno == EINTR;
+}
+static void ns_nonblock(hsock s) {
+  fcntl(SOCK(s), F_SETFL, fcntl(SOCK(s), F_GETFL) | O_NONBLOCK);
+  fcntl(SOCK(s), F_SETFD, FD_CLOEXEC);
+}
+static void ns_close(hsock s) { close(SOCK(s)); }
+static u32 ns_pending(hsock s) {
+  int v = 0;
+  return ioctl(SOCK(s), FIONREAD, &v) == 0 && v > 0 ? (u32)v : 0;
+}
+/* Readable / writable / failed, without waiting */
+static void ns_poll(hsock s, int *rd, int *wr, int *ex) {
+  struct pollfd p = {SOCK(s), POLLIN | POLLOUT, 0};
+  *rd = *wr = *ex = 0;
+  if (poll(&p, 1, 0) > 0) {
+    *rd = (p.revents & (POLLIN | POLLHUP)) != 0;
+    *wr = (p.revents & POLLOUT) != 0;
+    *ex = (p.revents & POLLERR) != 0;
+  }
+}
+static u64 now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000;
+}
+static void *dns_thread(void *p) { dns_work(p); return NULL; }
+static int start_dns(void *job) {
+  pthread_t t;
+  pthread_attr_t a;
+  pthread_attr_init(&a);
+  pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+  int ok = pthread_create(&t, &a, dns_thread, job) == 0;
+  pthread_attr_destroy(&a);
+  return ok;
+}
 #endif
+
+/* ------------------------------------------------------------------ host: shared */
+static int sink_put(sink *k, const void *p, u32 n) {
+  if (k->mem) { /* memory: keep what fits */
+    u32 room = k->cap - k->total;
+    if (n > room) n = room;
+    memcpy(k->mem + k->total, p, n);
+    k->total += n;
+    return 1;
+  }
+  if (!k->f && !(k->f = hf_open(k->path, 0, 1, D_CREATE, NULL))) { k->failed = 1; return 0; }
+  if (!hf_write(k->f, p, n)) { k->failed = 1; return 0; }
+  k->total += n;
+  return 1;
+}
+/* Close the file (creating it empty if no data came); returns 0 if it could not be written */
+static int sink_finish(sink *k) {
+  if (k->mem) return 1;
+  if (!k->f && !k->failed && !(k->f = hf_open(k->path, 0, 1, D_CREATE, NULL))) k->failed = 1;
+  if (k->f) { hf_close(k->f); k->f = 0; }
+  return !k->failed;
+}
+
+static hsock ns_tcp(void) {
+  if (!net_init()) return NO_SOCK;
+  hsock s = (hsock)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == NO_SOCK) return NO_SOCK;
+  ns_nonblock(s);
+  int one = 1;
+  setsockopt(SOCK(s), IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+  return s;
+}
+static void addr_of(struct sockaddr_in *a, const u8 ip[4], u16 port) {
+  memset(a, 0, sizeof *a);
+  a->sin_family = AF_INET;
+  memcpy(&a->sin_addr.s_addr, ip, 4);
+  a->sin_port = htons(port);
+}
+/* 1 = connected, 0 = in progress, -1 = failed. ip is in network order. */
+static int ns_connect(hsock s, const u8 ip[4], u16 port) {
+  struct sockaddr_in a;
+  addr_of(&a, ip, port);
+  if (connect(SOCK(s), (struct sockaddr *)&a, sizeof a) == 0) return 1;
+  return ns_wouldblock() ? 0 : -1;
+}
+static int ns_bind(hsock s, const u8 ip[4], u16 port) {
+  int one = 1;
+  setsockopt(SOCK(s), SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+  struct sockaddr_in a;
+  addr_of(&a, ip, port);
+  return bind(SOCK(s), (struct sockaddr *)&a, sizeof a) == 0;
+}
+static int ns_listen(hsock s) { return listen(SOCK(s), 4) == 0; }
+/* A waiting connection, or NO_SOCK; the peer's address in network order */
+static hsock ns_accept(hsock s, u8 ip[4], u16 *port) {
+  struct sockaddr_in a;
+  socklen_t l = sizeof a;
+  hsock n = (hsock)accept(SOCK(s), (struct sockaddr *)&a, &l);
+  if (n == NO_SOCK) return NO_SOCK;
+  ns_nonblock(n);
+  int one = 1;
+  setsockopt(SOCK(n), IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+  memcpy(ip, &a.sin_addr.s_addr, 4);
+  *port = ntohs(a.sin_port);
+  return n;
+}
+/* Bytes sent (0 = try later), or -1 */
+static int ns_send(hsock s, const u8 *b, u32 n) {
+  int r = send(SOCK(s), (const char *)b, (int)n, SEND_FLAGS);
+  if (r >= 0) return r;
+  return ns_wouldblock() ? 0 : -1;
+}
+/* Bytes received, 0 = nothing yet, -1 = error, -2 = the peer closed the connection */
+static int ns_recv(hsock s, u8 *b, u32 n) {
+  int r = recv(SOCK(s), (char *)b, (int)n, 0);
+  if (r > 0) return r;
+  if (r == 0) return -2;
+  return ns_wouldblock() ? 0 : -1;
+}
+/* Connection state of a socket with no data waiting: 1 = peer closed, -1 = error, 0 = open */
+static int ns_closed(hsock s) {
+  int rd, wr, ex;
+  ns_poll(s, &rd, &wr, &ex);
+  if (ex) return -1;
+  if (!rd) return 0;
+  char b;
+  int r = recv(SOCK(s), &b, 1, MSG_PEEK);
+  if (r == 0) return 1;
+  if (r < 0 && !ns_wouldblock()) return -1;
+  return 0;
+}
+/* A non-blocking connect: 1 = connected, 0 = still in progress, -1 = failed */
+static int ns_connected(hsock s) {
+  int rd, wr, ex, err = 0;
+  ns_poll(s, &rd, &wr, &ex);
+  if (!wr && !ex) return 0;
+  socklen_t l = sizeof err;
+  getsockopt(SOCK(s), SOL_SOCKET, SO_ERROR, (char *)&err, &l);
+  return (ex || err) ? -1 : 1;
+}
+
+typedef struct {
+  char host[256];
+  volatile int state; /* 0 idle, 1 looking up, 2 done */
+  int ok;
+  u8 ip[4]; /* network order */
+} dnsJob;
+
+static void dns_work(void *p) {
+  dnsJob *j = (dnsJob *)p;
+  struct addrinfo hints, *res = NULL;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  j->ok = 0;
+  if (net_init() && getaddrinfo(j->host, NULL, &hints, &res) == 0 && res) {
+    memcpy(j->ip, &((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr, 4);
+    j->ok = 1;
+    freeaddrinfo(res);
+  }
+  MEMBAR();
+  j->state = 2;
+}
 
 /* ================================================================== board */
 typedef struct {
@@ -607,6 +826,23 @@ typedef struct {
   int reset, mapper;                  /* rvmMachine (start of the machine struct) */
   int outF, tag;                      /* z80 struct */
 } m4Offsets;
+
+/* Sockets, as the real board has them: entry 0 reports DNS lookups, 1..4 are TCP sockets */
+#define NSOCK 5
+#define SEND_QUEUE 65536 /* data a socket may still have to send */
+enum { SK_OK = 0, SK_CONNECTING = 1, SK_SENDING = 2, SK_CLOSED = 3, SK_ACCEPTING = 4, SK_LOOKUP = 5, SK_ERROR = 0xF0 };
+
+typedef struct {
+  int used;     /* allocated with C_NETSOCKET */
+  int conn;     /* connected (by C_NETCONNECT or C_NETACCEPT) */
+  hsock fd;
+  u8 status;    /* SK_ */
+  u8 lastcmd;
+  u8 ip[4];     /* peer (or bound) address, network order */
+  u16 port;
+  u8 *out;      /* data still to send */
+  u32 outLen;
+} m4Sock;
 
 typedef struct {
   char name[NAMELEN]; /* long name, as the CPC can show it */
@@ -643,6 +879,13 @@ typedef struct m4 {
   int netOn;
   char netName[16], ssid[33], pw[65];
   u32 netChanged; /* bumped when the CPC changes the settings with |NETSET */
+
+  m4Sock sock[NSOCK];
+  dnsJob dns;       /* the lookup reported in socket entry 0 */
+  int netActive;    /* sockets or a lookup to look after */
+  u64 lastPoll;
+  u8 *httpMem;      /* |HTTPMEM download, read back with C_COPYBUF */
+  u32 httpLen;
 } m4;
 
 /* ------------------------------------------------------------------ registry machine -> m4 */
@@ -817,6 +1060,251 @@ static void reply(m4 *c, u16 cmd, const void *data, u32 len) {
 }
 static void reply_byte(m4 *c, u16 cmd, u8 v) { reply(c, cmd, &v, 1); }
 static void reply_str(m4 *c, u16 cmd, const char *s) { reply(c, cmd, s, (u32)strlen(s) + 1); }
+
+/* ------------------------------------------------------------------ sockets */
+static void str_arg(const u8 *d, u32 n, u32 *pos, char *out, int max);
+
+/* The socket table at &FE00, 16 bytes per socket: status, last command, bytes waiting (16 bit),
+   IP address as a little-endian number (+7 = first part), port (16 bit) */
+static u8 *sockinfo(m4 *c, int s) { return c->rom + ROM_SOCKINFO + s * 16; }
+
+static void sock_sync(m4 *c, int s, u32 waiting) {
+  m4Sock *k = &c->sock[s];
+  u8 *p = sockinfo(c, s);
+  if (waiting > 0xFFFF) waiting = 0xFFFF;
+  p[0] = k->status;
+  p[1] = k->lastcmd;
+  p[2] = (u8)waiting;
+  p[3] = (u8)(waiting >> 8);
+  for (int i = 0; i < 4; i++) p[4 + i] = k->ip[3 - i];
+  p[8] = (u8)k->port;
+  p[9] = (u8)(k->port >> 8);
+}
+
+static void net_update_active(m4 *c) {
+  int a = c->dns.state != 0;
+  for (int s = 1; s < NSOCK; s++) a |= c->sock[s].used;
+  c->netActive = a;
+}
+
+static void sock_free(m4 *c, int s) {
+  m4Sock *k = &c->sock[s];
+  if (k->used && k->fd != NO_SOCK) ns_close(k->fd);
+  free(k->out);
+  memset(k, 0, sizeof *k);
+  k->fd = NO_SOCK;
+  sock_sync(c, s, 0);
+}
+
+static void net_close_all(m4 *c) {
+  for (int s = 1; s < NSOCK; s++) sock_free(c, s);
+  memset(c->sock, 0, sizeof c->sock[0]); /* entry 0: last lookup */
+  c->sock[0].fd = NO_SOCK;
+  memset(c->rom + ROM_SOCKINFO, 0, NSOCK * 16);
+  net_update_active(c);
+}
+
+/* Send what a socket still has queued */
+static void sock_flush(m4Sock *k) {
+  while (k->outLen) {
+    int n = ns_send(k->fd, k->out, k->outLen);
+    if (n < 0) { k->status = SK_ERROR; k->outLen = 0; return; }
+    if (n == 0) return;
+    memmove(k->out, k->out + n, k->outLen - (u32)n);
+    k->outLen -= (u32)n;
+  }
+  if (k->status == SK_SENDING) k->status = SK_OK;
+}
+
+/* Bring the socket table up to date: finished connects, accepts, lookups and sends,
+   data waiting, and connections the other side closed */
+static void net_poll(m4 *c) {
+  if (c->dns.state == 2) {
+    MEMBAR();
+    m4Sock *z = &c->sock[0];
+    if (c->dns.ok) { memcpy(z->ip, c->dns.ip, 4); z->status = SK_OK; }
+    else z->status = SK_ERROR;
+    c->dns.state = 0;
+    sock_sync(c, 0, 0);
+    logf_(c, "  lookup %s -> %s", c->dns.host, c->dns.ok ? "found" : "failed");
+  }
+  for (int s = 1; s < NSOCK; s++) {
+    m4Sock *k = &c->sock[s];
+    if (!k->used) continue;
+    if (k->status == SK_CONNECTING) {
+      int r = ns_connected(k->fd);
+      if (r > 0) { k->status = SK_OK; k->conn = 1; logf_(c, "  socket %d connected", s); }
+      else if (r < 0) { k->status = SK_ERROR; logf_(c, "  socket %d: connect failed", s); }
+    } else if (k->status == SK_ACCEPTING) {
+      u8 ip[4];
+      u16 port;
+      hsock n = ns_accept(k->fd, ip, &port);
+      if (n != NO_SOCK) { /* the connection takes the listening socket's place, as on the board */
+        ns_close(k->fd);
+        k->fd = n;
+        k->conn = 1;
+        memcpy(k->ip, ip, 4);
+        k->port = port;
+        k->status = SK_OK;
+        logf_(c, "  socket %d accepted %d.%d.%d.%d:%u", s, ip[0], ip[1], ip[2], ip[3], port);
+      }
+    } else if (k->status == SK_SENDING)
+      sock_flush(k);
+    u32 waiting = 0;
+    if (k->conn && (k->status == SK_OK || k->status == SK_SENDING)) {
+      waiting = ns_pending(k->fd);
+      if (!waiting) { /* closed by the other side only once everything it sent has been read */
+        int cl = ns_closed(k->fd);
+        if (cl > 0) k->status = SK_CLOSED;
+        else if (cl < 0) k->status = SK_ERROR;
+      }
+    }
+    sock_sync(c, s, waiting);
+  }
+  net_update_active(c);
+}
+
+static void net_tick(m4 *c) {
+  u64 t = now_ms();
+  if (t != c->lastPoll) {
+    c->lastPoll = t;
+    net_poll(c);
+  }
+}
+
+static int sock_arg(m4 *c, const u8 *d, u32 n) {
+  if (n < 1) return -1;
+  int s = d[0];
+  return (s >= 1 && s < NSOCK && c->sock[s].used) ? s : -1;
+}
+/* An address from a command: little-endian number, as in the socket table */
+static void ip_arg(const u8 *d, u8 ip[4]) {
+  for (int i = 0; i < 4; i++) ip[i] = d[3 - i];
+}
+
+static void cmd_socket(m4 *c, u16 cmd, const u8 *d, u32 n) {
+  int s = sock_arg(c, d, n);
+  m4Sock *k = s > 0 ? &c->sock[s] : NULL;
+  u8 res = 0xFF;
+  switch (cmd) {
+  case C_NETSOCKET: { /* domain, type, protocol: always TCP */
+    for (s = 1; s < NSOCK && c->sock[s].used; s++) ;
+    hsock fd = (c->netOn && s < NSOCK) ? ns_tcp() : NO_SOCK;
+    if (fd != NO_SOCK) {
+      k = &c->sock[s];
+      memset(k, 0, sizeof *k);
+      k->fd = fd;
+      k->used = 1;
+      sock_sync(c, s, 0);
+      res = (u8)s;
+      logf_(c, "  socket %d", s);
+    }
+    break;
+  }
+  case C_NETCONNECT: /* socket, ip, port */
+    if (k && n >= 7 && !k->conn) {
+      ip_arg(d + 1, k->ip);
+      k->port = (u16)(d[5] | d[6] << 8);
+      k->lastcmd = 3;
+      int r = ns_connect(k->fd, k->ip, k->port);
+      k->status = r < 0 ? SK_ERROR : SK_CONNECTING; /* the next poll reports the connection */
+      sock_sync(c, s, 0);
+      logf_(c, "  socket %d connect %d.%d.%d.%d:%u", s, k->ip[0], k->ip[1], k->ip[2], k->ip[3], k->port);
+      if (r >= 0) res = 0;
+    }
+    break;
+  case C_NETCLOSE:
+    if (k) { sock_free(c, s); logf_(c, "  socket %d closed", s); }
+    res = 0;
+    break;
+  case C_NETSEND: { /* socket, size, data */
+    u32 len = n >= 3 ? (u32)(d[1] | d[2] << 8) : 0;
+    if (len > n - 3) len = n >= 3 ? n - 3 : 0;
+    if (!k || !k->conn || k->status == SK_ERROR || k->status == SK_CLOSED) break;
+    const u8 *data = d + 3;
+    k->lastcmd = 1;
+    if (!k->outLen) {
+      int r = ns_send(k->fd, data, len);
+      if (r < 0) { k->status = SK_ERROR; sock_sync(c, s, 0); break; }
+      data += r;
+      len -= (u32)r;
+    }
+    if (len) { /* the rest goes out from the poll; status 2 until then */
+      if (k->outLen + len > SEND_QUEUE) break;
+      if (!k->out && !(k->out = (u8 *)malloc(SEND_QUEUE))) break;
+      memcpy(k->out + k->outLen, data, len);
+      k->outLen += len;
+      k->status = SK_SENDING;
+    }
+    sock_sync(c, s, ns_pending(k->fd));
+    res = 0;
+    break;
+  }
+  case C_NETBIND: /* socket, ip (0 = any), port */
+    if (k && n >= 7) {
+      ip_arg(d + 1, k->ip);
+      k->port = (u16)(d[5] | d[6] << 8);
+      if (ns_bind(k->fd, k->ip, k->port)) res = 0;
+      logf_(c, "  socket %d bind port %u -> %s", s, k->port, res ? "failed" : "ok");
+    }
+    break;
+  case C_NETLISTEN:
+    if (k && ns_listen(k->fd)) res = 0;
+    break;
+  case C_NETACCEPT: /* the poll takes the connection when it comes */
+    if (k) {
+      k->status = SK_ACCEPTING;
+      k->lastcmd = 4;
+      sock_sync(c, s, 0);
+      res = 0;
+    }
+    break;
+  }
+  net_update_active(c);
+  reply_byte(c, cmd, res);
+}
+
+/* socket, size -> result, size received, data */
+static void cmd_recv(m4 *c, const u8 *d, u32 n) {
+  u8 *r = R(c);
+  int s = sock_arg(c, d, n);
+  u32 want = n >= 3 ? (u32)(d[1] | d[2] << 8) : 0, got = 0;
+  u8 res = 0xFF;
+  if (want > 0x800) want = 0x800;
+  if (s > 0 && c->sock[s].conn) {
+    m4Sock *k = &c->sock[s];
+    int g = want ? ns_recv(k->fd, r + 6, want) : 0;
+    k->lastcmd = 5;
+    if (g >= 0) { got = (u32)g; res = 0; }
+    else if (g == -2) { res = 0; k->status = SK_CLOSED; }
+    else k->status = SK_ERROR;
+    sock_sync(c, s, ns_pending(k->fd));
+  }
+  r[3] = res;
+  r[4] = (u8)got;
+  r[5] = (u8)(got >> 8);
+  reply(c, C_NETRECV, NULL, 3 + got);
+}
+
+/* host name -> lookup in progress; socket entry 0 gets the result */
+static void cmd_hostip(m4 *c, const u8 *d, u32 n) {
+  char host[256];
+  u32 pos = 0;
+  str_arg(d, n, &pos, host, sizeof host);
+  if (!c->netOn || !host[0] || c->dns.state) { reply_byte(c, C_NETHOSTIP, 0xFF); return; }
+  m4Sock *z = &c->sock[0];
+  memset(z->ip, 0, 4);
+  z->status = SK_LOOKUP;
+  z->lastcmd = 2;
+  sock_sync(c, 0, 0);
+  snprintf(c->dns.host, sizeof c->dns.host, "%s", host);
+  c->dns.ok = 0;
+  c->dns.state = 1;
+  if (!start_dns(&c->dns)) dns_work(&c->dns); /* no thread: look it up now */
+  net_update_active(c);
+  logf_(c, "  lookup %s", host);
+  reply_byte(c, C_NETHOSTIP, 1);
+}
 
 /* ------------------------------------------------------------------ files */
 static void close_fd(m4 *c, int f) {
@@ -1198,6 +1686,19 @@ static void cmd_getnetwork(m4 *c) {
   reply(c, C_GETNETWORK, z, sizeof z);
 }
 
+/* "[http[s]://]host[:port][/path]" -> its parts (p is changed) */
+static void parse_url(char *p, char *host, int hostLen, int *port, int *secure, const char **path) {
+  *secure = 0;
+  if (!ci_ncmp(p, "http://", 7)) p += 7;
+  else if (!ci_ncmp(p, "https://", 8)) { p += 8; *secure = 1; }
+  char *slash = strchr(p, '/');
+  copy_field(host, hostLen, p, slash ? (int)(slash - p) : (int)strlen(p));
+  *path = slash ? slash : "/";
+  *port = *secure ? 443 : 80;
+  char *colon = strchr(host, ':');
+  if (colon) { *colon = 0; *port = atoi(colon + 1); }
+}
+
 /* |HTTPGET,"[@]host[:port]/path[>file]" downloads into the current SD folder */
 static void cmd_httpget(m4 *c, const u8 *d, u32 n) {
   char s[600], msg[700], emsg[100];
@@ -1205,19 +1706,13 @@ static void cmd_httpget(m4 *c, const u8 *d, u32 n) {
   str_arg(d, n, &pos, s, sizeof s);
   if (!c->netOn) { reply_str(c, C_HTTPGET, "WiFi is off.\r\n"); return; }
   char *p = s;
-  int silent = 0, secure = 0;
+  int silent = 0, secure, port;
   if (*p == '@') { silent = 1; p++; }
-  if (!ci_ncmp(p, "http://", 7)) p += 7;
-  else if (!ci_ncmp(p, "https://", 8)) { p += 8; secure = 1; }
   char *out = strchr(p, '>');
   if (out) *out++ = 0;
-  char *path = strchr(p, '/');
   char host[256];
-  copy_field(host, sizeof host, p, path ? (int)(path - p) : (int)strlen(p));
-  if (!path) path = "/";
-  int port = secure ? 443 : 80;
-  char *colon = strchr(host, ':');
-  if (colon) { *colon = 0; port = atoi(colon + 1); }
+  const char *path;
+  parse_url(p, host, sizeof host, &port, &secure, &path);
 
   /* output file name: after '>', else the last part of the path */
   char fname[260];
@@ -1238,13 +1733,52 @@ static void cmd_httpget(m4 *c, const u8 *d, u32 n) {
     return;
   }
   logf_(c, "  httpget host=%s port=%d path=%s -> %s", host, port, path, fname);
-  u32 total = 0;
-  const char *err = host_http_get(host, port, secure, path, full, &total, emsg, sizeof emsg);
+  sink k;
+  memset(&k, 0, sizeof k);
+  k.path = full;
+  const char *err = host_http_get(host, port, secure, path, &k, emsg, sizeof emsg);
   c->dirValid = 0;
   if (err) snprintf(msg, sizeof msg, "%s\r\n", err);
   else if (silent) msg[0] = 0;
-  else snprintf(msg, sizeof msg, "Downloaded %s (%lu bytes).\r\n", fname, (unsigned long)total);
+  else snprintf(msg, sizeof msg, "Downloaded %s (%lu bytes).\r\n", fname, (unsigned long)k.total);
   reply_str(c, C_HTTPGET, msg);
+}
+
+/* |HTTPMEM: size, "url" -> bytes downloaded (at most 'size'); the ROM then fetches them in
+   chunks with C_COPYBUF and copies them to the CPC address */
+static void cmd_httpgetmem(m4 *c, const u8 *d, u32 n) {
+  u32 cap = n >= 2 ? (u32)(d[0] | d[1] << 8) : 0, pos = 2;
+  char url[600], host[256];
+  str_arg(d, n, &pos, url, sizeof url);
+  free(c->httpMem);
+  c->httpMem = NULL;
+  c->httpLen = 0;
+  if (c->netOn && cap && url[0] && (c->httpMem = (u8 *)malloc(cap)) != NULL) {
+    int port, secure;
+    const char *path;
+    char emsg[100];
+    parse_url(url, host, sizeof host, &port, &secure, &path);
+    sink k;
+    memset(&k, 0, sizeof k);
+    k.mem = c->httpMem;
+    k.cap = cap;
+    const char *err = host_http_get(host, port, secure, path, &k, emsg, sizeof emsg);
+    c->httpLen = err ? 0 : k.total;
+    logf_(c, "  httpmem %s%s -> %s (%u bytes)", host, path, err ? err : "ok", c->httpLen);
+  }
+  u8 out[2] = {(u8)c->httpLen, (u8)(c->httpLen >> 8)};
+  reply(c, C_HTTPGETMEM, out, 2);
+}
+
+/* offset, size -> that part of the |HTTPMEM download */
+static void cmd_copybuf(m4 *c, const u8 *d, u32 n) {
+  u32 off = n >= 2 ? (u32)(d[0] | d[1] << 8) : 0, size = n >= 4 ? (u32)(d[2] | d[3] << 8) : 0;
+  if (size > RESP_LIMIT - 3) size = RESP_LIMIT - 3;
+  u8 *r = R(c) + 3;
+  memset(r, 0, size);
+  if (c->httpMem && off < c->httpLen)
+    memcpy(r, c->httpMem + off, c->httpLen - off < size ? c->httpLen - off : size);
+  reply(c, C_COPYBUF, NULL, size);
 }
 
 /* ------------------------------------------------------------------ dispatcher */
@@ -1254,6 +1788,7 @@ static void execute(m4 *c) {
   const u8 *d = c->cmd + 3;
   u32 n = c->cmdLen - 3;
   c->commands++;
+  if (c->netActive) net_poll(c);
   if (c->log) {
     char hex[64] = "";
     for (u32 i = 0; i < n && i < 16; i++) sprintf(hex + i * 3, "%02X ", d[i]);
@@ -1325,13 +1860,21 @@ static void execute(m4 *c) {
   case C_NETRSSI: reply_byte(c, cmd, c->netOn ? 0xCE : 31); break; /* -50 dBm; 31 = no signal */
   case C_GETNETWORK: cmd_getnetwork(c); break;
   case C_SETNETWORK: cmd_setnetwork(c, d, n); break;
-  case C_WIFIPOW: c->netOn = n >= 1 && d[0]; c->netChanged++; reply_byte(c, cmd, 0); break;
-  case C_HTTPGET: cmd_httpget(c, d, n); break;
-  case C_HTTPGETMEM: {
-    u8 z[2] = {0, 0};
-    reply(c, cmd, z, 2);
+  case C_WIFIPOW:
+    c->netOn = n >= 1 && d[0];
+    if (!c->netOn) net_close_all(c);
+    c->netChanged++;
+    reply_byte(c, cmd, 0);
     break;
-  }
+  case C_HTTPGET: cmd_httpget(c, d, n); break;
+  case C_HTTPGETMEM: cmd_httpgetmem(c, d, n); break;
+  case C_COPYBUF: cmd_copybuf(c, d, n); break;
+  case C_NETSOCKET: case C_NETCONNECT: case C_NETCLOSE: case C_NETSEND:
+  case C_NETBIND: case C_NETLISTEN: case C_NETACCEPT:
+    cmd_socket(c, cmd, d, n);
+    break;
+  case C_NETRECV: cmd_recv(c, d, n); break;
+  case C_NETHOSTIP: cmd_hostip(c, d, n); break;
   case C_CONFIG:
     if (n >= 1) {
       u32 off = d[0], len = n - 1;
@@ -1387,6 +1930,7 @@ static void m4Reset(void *m, u32 hard) {
   m4 *c = lookup(m);
   if (!c) return;
   close_all(c);
+  net_close_all(c);
   c->cmdLen = 0;
   c->dirValid = 0;
   if (hard) {
@@ -1404,6 +1948,9 @@ static void m4Out(void *z, u16 port, u8 v) {
   void *m = FIELD(void *, z, g_tagOff);
   m4 *c = lookup(m);
   if (c) {
+    /* CPC programs wait for sockets by reading the socket table; the firmware's interrupt
+       code (keyboard scan) makes OUTs all the time, so keep the table current from here */
+    if (c->netActive) net_tick(c);
     u8 hi = (u8)(port >> 8);
     if (hi == 0xFE) {
       if (c->cmdLen < sizeof c->cmd) c->cmd[c->cmdLen++] = v;
@@ -1446,6 +1993,7 @@ EXPORT void *m4Create(const char *romPath, const char *sdPath, int slot, const c
     return NULL;
   }
   c->slot = slot;
+  for (int s = 0; s < NSOCK; s++) c->sock[s].fd = NO_SOCK;
   if (logPath && logPath[0]) c->log = host_fopen(logPath, "a");
   logf_(c, "m4Create rom=%s sd=%s slot=%d", romPath, sdPath, slot);
   return c;
@@ -1498,6 +2046,7 @@ EXPORT void m4SetState(void *ctx, const u8 *buf, int len) {
   m4 *c = (m4 *)ctx;
   if (!c || len != (int)sizeof c->rom) return;
   memcpy(c->rom, buf, sizeof c->rom);
+  net_close_all(c); /* connections are not part of a snapshot */
   logf_(c, "state restored");
 }
 EXPORT int m4GetCwd(void *ctx, char *buf, int len) {
@@ -1540,6 +2089,7 @@ EXPORT void m4SetNet(void *ctx, int on, const char *name, const char *ssid, cons
   m4 *c = (m4 *)ctx;
   if (!c) return;
   c->netOn = on ? 1 : 0;
+  if (!on) net_close_all(c);
   if (name) copy_field(c->netName, sizeof c->netName, name, (int)strlen(name));
   if (ssid) copy_field(c->ssid, sizeof c->ssid, ssid, (int)strlen(ssid));
   if (pw) copy_field(c->pw, sizeof c->pw, pw, (int)strlen(pw));
