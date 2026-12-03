@@ -1,0 +1,12 @@
+﻿# build output and packages (the packages contain the M4 ROM)
+build/
+dist/
+setup/Output/
+# the M4 ROM is not distributed here
+*.ROM
+*.rom
+# test leftovers
+*.exe
+*.obj
+*.so
+*.dll
