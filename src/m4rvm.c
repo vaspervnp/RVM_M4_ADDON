@@ -245,10 +245,6 @@ static int hf_seek(hfile f, u64 pos) {
   li.QuadPart = (LONGLONG)pos;
   return SetFilePointerEx((HANDLE)f, li, NULL, FILE_BEGIN) != 0;
 }
-static void hf_seek_end(hfile f) {
-  LARGE_INTEGER z = {0};
-  SetFilePointerEx((HANDLE)f, z, NULL, FILE_END);
-}
 static u64 hf_tell(hfile f) {
   LARGE_INTEGER z = {0}, p = {0};
   SetFilePointerEx((HANDLE)f, z, &p, FILE_CURRENT);
@@ -502,7 +498,6 @@ static int hf_write(hfile f, const void *buf, u32 n) {
   return 1;
 }
 static int hf_seek(hfile f, u64 pos) { return lseek(FD(f), (off_t)pos, SEEK_SET) >= 0; }
-static void hf_seek_end(hfile f) { lseek(FD(f), 0, SEEK_END); }
 static u64 hf_tell(hfile f) {
   off_t p = lseek(FD(f), 0, SEEK_CUR);
   return p < 0 ? 0 : (u64)p;
@@ -851,6 +846,35 @@ typedef struct {
   u32 size;
 } m4DirEnt;
 
+/* A .dsk image (standard "MV - CPC" or "EXTENDED CPC DSK"), kept in memory while it is used */
+#define DSK_TRACKS 84 /* per side */
+#define DSK_SECTS 29  /* per track */
+#define DSK_MAXSIZE (4u << 20)
+typedef struct { u8 id, n; u32 off, len; } dskSect; /* sector ID, size code, where its data is */
+typedef struct { int count; dskSect s[DSK_SECTS]; } dskTrack;
+typedef struct {
+  char path[PATHLEN]; /* host path, "" = nothing loaded */
+  u8 *img;
+  u32 len;
+  int tracks, sides;
+  dskTrack trk[DSK_TRACKS * 2]; /* track * sides + side */
+  /* AMSDOS file system: Data, System or IBM format, 1K blocks, 64 directory entries */
+  int fs;
+  int off, spt; /* reserved tracks, sectors per track */
+  u8 firstId;   /* first sector ID of a track */
+  int blocks;   /* blocks on the disc, the directory's two included */
+} dskImg;
+
+/* A file inside a .dsk, open on a file descriptor: read into memory when opened, written
+   back to the image when it is closed */
+typedef struct {
+  int used, write, dirty, user;
+  u8 *data;
+  u32 len, cap, pos;
+  char dsk[PATHLEN]; /* host path of the image */
+  u8 n11[11];        /* AMSDOS name, space padded */
+} memFile;
+
 typedef struct m4 {
   u8 rom[0x4000];
   u8 romD[0x4000];
@@ -860,7 +884,15 @@ typedef struct m4 {
 
   char root[PATHLEN / 2]; /* SD card folder on the host */
   char cwd[PATHLEN];      /* current dir relative to root, SEP separated, "" = root */
+  int cwdDsk;             /* cwd is a .dsk image */
   hfile fd[MAX_FD];
+  memFile mf[MAX_FD];     /* or a file inside a .dsk */
+
+  dskImg dk;     /* the image last used */
+  int dskStale;  /* read the image again from the host before using it */
+  int rDsk;      /* set by resolve(): the path is a file inside a .dsk (rInner) */
+  int rIsDsk;    /* set by resolve(): the path is a .dsk image itself */
+  char rInner[16];
 
   m4DirEnt *dir;
   int dirCount, dirPos, dirValid;
@@ -982,10 +1014,318 @@ static int find_entry(const char *dir, const char *comp, char *real, int realLen
   return found;
 }
 
+/* ------------------------------------------------------------------ .dsk images */
+/* A .dsk image on the SD card works like a folder: |CD into it, CAT, LOAD/RUN, SAVE, ERA,
+   REN, |FCP. The BIOS sector commands (C_READSECTOR, C_WRITESECTOR) use the image that is
+   the current directory. Files use the AMSDOS file system: Data format (sectors &C1-&C9),
+   System (&41-&49, 2 reserved tracks) or IBM (&01-&08, 1 reserved track); 1K blocks,
+   64 directory entries in blocks 0 and 1, 16 one-byte block numbers per entry. */
+static u32 le16(const u8 *p) { return (u32)(p[0] | p[1] << 8); }
+
+static int is_dsk_name(const char *n) {
+  size_t l = strlen(n);
+  return l > 4 && !ci_cmp(n + l - 4, ".dsk");
+}
+
+static int dsk_parse(dskImg *k) {
+  const u8 *b = k->img;
+  memset(k->trk, 0, sizeof k->trk);
+  k->fs = 0;
+  if (k->len < 256) return 0;
+  int ext;
+  if (!memcmp(b, "MV - CPC", 8)) ext = 0;
+  else if (!memcmp(b, "EXTENDED", 8)) ext = 1;
+  else return 0;
+  k->tracks = b[0x30];
+  k->sides = b[0x31];
+  if (!k->tracks || k->sides < 1 || k->sides > 2) return 0;
+  if (k->tracks > DSK_TRACKS) k->tracks = DSK_TRACKS;
+  u32 pos = 256;
+  for (int i = 0; i < k->tracks * k->sides; i++) {
+    u32 tsz = ext ? (u32)b[0x34 + i] << 8 : le16(b + 0x32);
+    if (!tsz) continue; /* unformatted track (extended format) */
+    if (pos + tsz > k->len) break; /* the image stops early */
+    const u8 *t = b + pos;
+    if (!memcmp(t, "Track-Info", 10)) {
+      int cnt = t[0x15] > DSK_SECTS ? DSK_SECTS : t[0x15];
+      u32 so = pos + 0x100, end = pos + tsz;
+      dskTrack *tr = &k->trk[i];
+      for (int s = 0; s < cnt; s++) {
+        const u8 *si = t + 0x18 + s * 8;
+        u32 sl = ext ? le16(si + 6) : (t[0x14] < 7 ? 128u << t[0x14] : 0x1800);
+        if (so + sl > end) sl = so < end ? end - so : 0;
+        tr->s[s].id = si[2];
+        tr->s[s].n = si[3];
+        tr->s[s].off = so;
+        tr->s[s].len = sl;
+        tr->count++;
+        so += sl;
+      }
+    }
+    pos += tsz;
+  }
+  /* the format comes from the sector IDs of track 0 */
+  dskTrack *t0 = &k->trk[0];
+  u8 mn = 0xFF;
+  for (int s = 0; s < t0->count; s++)
+    if (t0->s[s].id < mn) mn = t0->s[s].id;
+  int off = mn == 0xC1 ? 0 : mn == 0x41 ? 2 : mn == 0x01 ? 1 : -1;
+  if (off >= 0 && t0->count >= 8 && t0->count <= 10) {
+    k->off = off;
+    k->spt = t0->count;
+    k->firstId = mn;
+    k->blocks = (40 - off) * k->spt / 2; /* AMSDOS: 180 (Data), 171 (System), 156 (IBM) */
+    k->fs = 1;
+  }
+  return 1;
+}
+
+/* The image at host path 'full', read from the host if it is not the one in memory */
+static dskImg *dsk_get(m4 *c, const char *full) {
+  dskImg *k = &c->dk;
+  if (k->img && !c->dskStale && !strcmp(k->path, full)) return k;
+  free(k->img);
+  k->img = NULL;
+  k->path[0] = 0;
+  c->dskStale = 0;
+  hfile f = hf_open(full, 1, 0, D_EXISTING, NULL);
+  if (!f) return NULL;
+  u64 sz = hf_size(f);
+  u32 got = 0;
+  if (sz >= 256 && sz <= DSK_MAXSIZE && (k->img = (u8 *)malloc((size_t)sz)) != NULL &&
+      (!hf_read(f, k->img, (u32)sz, &got) || got != sz)) {
+    free(k->img);
+    k->img = NULL;
+  }
+  hf_close(f);
+  if (!k->img) return NULL;
+  k->len = (u32)sz;
+  if (!dsk_parse(k)) {
+    free(k->img);
+    k->img = NULL;
+    logf_(c, "  %s is not a .dsk image", full);
+    return NULL;
+  }
+  snprintf(k->path, sizeof k->path, "%s", full);
+  logf_(c, "  dsk %s: %d tracks, %d sides, %s", full, k->tracks, k->sides,
+        !k->fs ? "no AMSDOS file system" : k->firstId == 0xC1 ? "Data format" : k->firstId == 0x41 ? "System format" : "IBM format");
+  return k;
+}
+
+/* Write bytes [off, off+len) of the image back to its file (the whole image if len is 0) */
+static int dsk_save(m4 *c, dskImg *k, u32 off, u32 len) {
+  int r = FR_OK;
+  hfile f = hf_open(k->path, 0, 1, len ? D_EXISTING : D_CREATE, &r);
+  if (!f) return r ? r : FR_DENIED;
+  if (!len) len = k->len;
+  int ok = hf_seek(f, off) && hf_write(f, k->img + off, len);
+  hf_close(f);
+  if (!ok) {
+    c->dskStale = 1;
+    return FR_DISK_ERR;
+  }
+  return FR_OK;
+}
+
+static dskSect *dsk_find(dskImg *k, int track, int side, u8 id) {
+  if (track < 0 || track >= k->tracks || side >= k->sides) return NULL;
+  dskTrack *t = &k->trk[track * k->sides + side];
+  for (int i = 0; i < t->count; i++)
+    if (t->s[i].id == id) return &t->s[i];
+  return NULL;
+}
+
+/* 512-byte logical sector L of the file system, or NULL if the image does not have it */
+static u8 *fs_sec(dskImg *k, int L) {
+  dskSect *s = dsk_find(k, k->off + L / k->spt, 0, (u8)(k->firstId + L % k->spt));
+  return s && s->len >= 512 ? k->img + s->off : NULL;
+}
+static u8 *fs_dirent(dskImg *k, int i) {
+  u8 *s = fs_sec(k, i / 16);
+  return s ? s + (i % 16) * 32 : NULL;
+}
+static int fs_valid(const u8 *e) { return e && e[0] <= 15; }
+static int fs_extent(const u8 *e) { return (e[12] & 31) + 32 * (e[14] & 63); }
+
+/* "NAME.EXT" -> 11 bytes, space padded, upper case; 0 if it is not a valid AMSDOS name */
+static int fs_name11(const char *s, u8 out[11]) {
+  memset(out, ' ', 11);
+  int i = 0, j = 0;
+  for (; s[j] && s[j] != '.'; j++) {
+    if (i >= 8) return 0;
+    out[i++] = (u8)toupper((u8)s[j]);
+  }
+  if (!i) return 0;
+  if (s[j] == '.')
+    for (int e = 0, x = j + 1; s[x]; x++) {
+      if (e >= 3) return 0;
+      out[8 + e++] = (u8)toupper((u8)s[x]);
+    }
+  for (i = 0; i < 11; i++)
+    if (out[i] <= ' ' && out[i] != ' ') return 0;
+    else if (out[i] >= 127 || strchr("<>.,;:=?*[]|/\\\"", out[i])) return 0;
+  return 1;
+}
+static int fs_match(const u8 *e, const u8 n11[11]) {
+  for (int i = 0; i < 11; i++)
+    if ((e[1 + i] & 0x7F) != n11[i]) return 0;
+  return 1;
+}
+/* "NAME.EXT" (or "NAME") of a directory entry */
+static void fs_name_str(const u8 *e, char out[13]) {
+  int l = 0;
+  for (int i = 0; i < 8 && (e[1 + i] & 0x7F) != ' '; i++) out[l++] = (char)(e[1 + i] & 0x7F);
+  if ((e[9] & 0x7F) != ' ') {
+    out[l++] = '.';
+    for (int i = 0; i < 3 && (e[9 + i] & 0x7F) != ' '; i++) out[l++] = (char)(e[9 + i] & 0x7F);
+  }
+  out[l] = 0;
+}
+
+/* The user number of file 'n11': user 0 if it is there, else the first other user; -1 = none */
+static int fs_lookup(dskImg *k, const u8 n11[11]) {
+  int found = -1;
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i);
+    if (!fs_valid(e) || !fs_match(e, n11)) continue;
+    if (e[0] == 0) return 0;
+    if (found < 0) found = e[0];
+  }
+  return found;
+}
+static int fs_is(const u8 *e, int user, const u8 n11[11]) { return fs_valid(e) && e[0] == user && fs_match(e, n11); }
+
+/* File size (whole 128-byte records) and attributes */
+static u32 fs_size(dskImg *k, int user, const u8 n11[11], int *ro, int *sys) {
+  u32 rec = 0;
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i);
+    if (!fs_is(e, user, n11)) continue;
+    u32 r = (u32)fs_extent(e) * 128 + (e[15] > 128 ? 128 : e[15]);
+    if (r > rec) rec = r;
+    if (ro) *ro = (e[9] & 0x80) != 0;
+    if (sys) *sys = (e[10] & 0x80) != 0;
+  }
+  return rec * 128;
+}
+
+/* The whole file, in a malloc'd buffer */
+static u8 *fs_read(dskImg *k, int user, const u8 n11[11], u32 *len) {
+  u32 total = fs_size(k, user, n11, NULL, NULL);
+  u8 *buf = (u8 *)calloc(1, total + 1);
+  if (!buf) return NULL;
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i);
+    if (!fs_is(e, user, n11)) continue;
+    u32 base = (u32)fs_extent(e) * 16384;
+    for (int b = 0; b < 16; b++) {
+      int blk = e[16 + b];
+      if (!blk || blk >= k->blocks) continue;
+      for (int h = 0; h < 2; h++) {
+        u32 at = base + (u32)b * 1024 + (u32)h * 512;
+        if (at >= total) break;
+        u8 *s = fs_sec(k, blk * 2 + h);
+        if (s) memcpy(buf + at, s, total - at < 512 ? total - at : 512);
+      }
+    }
+  }
+  *len = total;
+  return buf;
+}
+
+/* Blocks in use, not counting the entries of file (user, n11) when skip is set */
+static void fs_used(dskImg *k, u8 used[256], int skip, int user, const u8 *n11) {
+  memset(used, 0, 256);
+  used[0] = used[1] = 1;
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i);
+    if (!fs_valid(e) || (skip && fs_is(e, user, n11))) continue;
+    for (int b = 0; b < 16; b++)
+      if (e[16 + b] && e[16 + b] < k->blocks) used[e[16 + b]] = 1;
+  }
+}
+static u32 fs_free_k(dskImg *k) {
+  u8 used[256];
+  fs_used(k, used, 0, 0, NULL);
+  u32 n = 0;
+  for (int b = 0; b < k->blocks && b < 256; b++) n += !used[b];
+  return n;
+}
+static void fs_delete(dskImg *k, int user, const u8 n11[11]) {
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i);
+    if (fs_is(e, user, n11)) e[0] = 0xE5;
+  }
+}
+
+/* Write file (user, n11) with 'len' bytes, replacing any old one. Changes the image in
+   memory only; the caller saves it. */
+static int fs_write(dskImg *k, int user, const u8 n11[11], const u8 *data, u32 len) {
+  u32 records = (len + 127) / 128;
+  int nblk = (int)((len + 1023) / 1024), nent = nblk ? (nblk + 15) / 16 : 1;
+  u8 used[256];
+  fs_used(k, used, 1, user, n11);
+  int freeBlk = 0, freeEnt = 0;
+  for (int b = 0; b < k->blocks && b < 256; b++) freeBlk += !used[b];
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i);
+    if (!e) return FR_DISK_ERR;
+    if (e[0] == 0xE5 || fs_is(e, user, n11)) freeEnt++;
+  }
+  if (freeBlk < nblk || freeEnt < nent || nent > 32 * 64) return FR_DENIED; /* disc full */
+  fs_delete(k, user, n11);
+  int ent = 0, blk = 2;
+  u32 done = 0;
+  for (int x = 0; x < nent; x++) {
+    u8 *e = NULL;
+    for (; ent < 64; ent++)
+      if ((e = fs_dirent(k, ent)) != NULL && e[0] == 0xE5) break;
+    if (ent++ >= 64 || !e) return FR_DISK_ERR;
+    memset(e, 0, 32);
+    e[0] = (u8)user;
+    memcpy(e + 1, n11, 11);
+    e[12] = (u8)(x & 31);
+    e[14] = (u8)(x >> 5);
+    u32 left = records - (u32)x * 128;
+    e[15] = (u8)(left > 128 ? 128 : left);
+    for (int b = 0; b < 16 && done < len; b++) {
+      while (used[blk]) blk++;
+      used[blk] = 1;
+      e[16 + b] = (u8)blk;
+      for (int h = 0; h < 2; h++) {
+        u8 *s = fs_sec(k, blk * 2 + h);
+        if (!s) return FR_DISK_ERR;
+        u32 n = done < len ? (len - done < 512 ? len - done : 512) : 0;
+        if (n) memcpy(s, data + done, n);
+        memset(s + n, 0x1A, 512 - n); /* AMSDOS fills the rest of a record with EOF */
+        done += n;
+      }
+    }
+  }
+  return FR_OK;
+}
+
+/* Store a whole file into image 'dskPath' and save the image */
+static int dsk_put(m4 *c, const char *dskPath, int user, const u8 n11[11], const u8 *data, u32 len) {
+  dskImg *k = dsk_get(c, dskPath);
+  if (!k) return FR_DISK_ERR;
+  if (!k->fs) return FR_DENIED;
+  int ro = 0;
+  if (fs_lookup(k, n11) >= 0) fs_size(k, user, n11, &ro, NULL);
+  if (ro) return FR_DENIED;
+  int r = fs_write(k, user, n11, data, len);
+  if (r == FR_OK) r = dsk_save(c, k, 0, 0);
+  else c->dskStale = 1; /* the image in memory may be half written: read it again */
+  return r;
+}
+
 /* Resolve a CPC path (relative to cwd, or absolute with leading '/') into
    rel = path relative to root ("" = root) and full = absolute host path.
    Each component is matched case-insensitively against long and 8.3 names; the last
-   component may not exist (for create). Returns FR_OK or an FR_ error. */
+   component may not exist (for create). Returns FR_OK or an FR_ error.
+   A .dsk image in the path works like a folder: if the path ends at the image, c->rIsDsk is set;
+   if it names a file inside the image, c->rDsk is set, rInner is that name, 'full' is the
+   image and 'exists' says whether the image has the file. */
 static int resolve(m4 *c, const char *cpath, char *rel, char *full, int *exists, int *isdir) {
   char path[600];
   strncpy(path, cpath, sizeof path - 1);
@@ -996,8 +1336,14 @@ static int resolve(m4 *c, const char *cpath, char *rel, char *full, int *exists,
   if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') p += 2; /* drop drive letter */
 
   char cur[PATHLEN];
+  int inDsk = 0; /* cur is a .dsk image */
+  c->rDsk = c->rIsDsk = 0;
+  c->rInner[0] = 0;
   if (is_sep(*p)) cur[0] = 0;
-  else strcpy(cur, c->cwd);
+  else {
+    strcpy(cur, c->cwd);
+    inDsk = c->cwdDsk;
+  }
 
   if (exists) *exists = 1;
   if (isdir) *isdir = 1; /* root / empty path */
@@ -1019,17 +1365,34 @@ static int resolve(m4 *c, const char *cpath, char *rel, char *full, int *exists,
       char *s = strrchr(cur, SEP);
       if (s) *s = 0;
       else cur[0] = 0;
+      inDsk = 0;
       continue;
+    }
+    if (inDsk) { /* a file inside the image */
+      u8 n11[11];
+      if (!last) return FR_NO_PATH;
+      if (!fs_name11(comp, n11)) return FR_INVALID_NAME;
+      char img[PATHLEN];
+      join(img, c->root, cur);
+      dskImg *k = dsk_get(c, img);
+      if (!k) return FR_DISK_ERR;
+      c->rDsk = 1;
+      snprintf(c->rInner, sizeof c->rInner, "%s", comp);
+      if (rel) strcpy(rel, cur);
+      if (full) strcpy(full, img);
+      if (exists) *exists = k->fs && fs_lookup(k, n11) >= 0;
+      if (isdir) *isdir = 0;
+      return FR_OK;
     }
     char here[PATHLEN], real[NAMELEN];
     join(here, c->root, cur);
-    int d = 0;
-    if (!find_entry(here, comp, real, sizeof real, &d)) {
+    int d = 0, found = find_entry(here, comp, real, sizeof real, &d);
+    if (!found) {
       if (!last) return FR_NO_PATH;
       snprintf(real, sizeof real, "%s", comp);
       if (exists) *exists = 0;
       d = 0;
-    } else if (!last && !d) return FR_NO_PATH;
+    } else if (!last && !d && !is_dsk_name(real)) return FR_NO_PATH;
     if (isdir) *isdir = d;
     if (strlen(c->root) + strlen(cur) + strlen(real) + 3 >= PATHLEN) return FR_INVALID_NAME;
     if (cur[0]) {
@@ -1038,8 +1401,13 @@ static int resolve(m4 *c, const char *cpath, char *rel, char *full, int *exists,
       cur[l + 1] = 0;
     }
     strcat(cur, real);
+    inDsk = found && !d && is_dsk_name(real);
   } while (!last);
 
+  if (inDsk) {
+    c->rIsDsk = 1;
+    if (isdir) *isdir = 0;
+  }
   if (rel) strcpy(rel, cur);
   if (full) join(full, c->root, cur);
   return FR_OK;
@@ -1307,16 +1675,107 @@ static void cmd_hostip(m4 *c, const u8 *d, u32 n) {
 }
 
 /* ------------------------------------------------------------------ files */
-static void close_fd(m4 *c, int f) {
-  if (f > 0 && f < MAX_FD && c->fd[f]) {
+/* A file descriptor is a host file (fd[]) or a file inside a .dsk (mf[]) */
+static int fd_ok(m4 *c, int f) { return f > 0 && f < MAX_FD && (c->fd[f] || c->mf[f].used); }
+
+static int close_fd(m4 *c, int f) {
+  int r = FR_OK;
+  if (f <= 0 || f >= MAX_FD) return FR_INVALID_OBJECT;
+  if (c->fd[f]) {
     hf_close(c->fd[f]);
     c->fd[f] = 0;
   }
+  memFile *m = &c->mf[f];
+  if (m->used) {
+    if (m->dirty) {
+      r = dsk_put(c, m->dsk, m->user, m->n11, m->data, m->len);
+      c->dirValid = 0;
+      logf_(c, "  stored %.11s in %s -> %d", (const char *)m->n11, m->dsk, r);
+    }
+    free(m->data);
+    memset(m, 0, sizeof *m);
+  }
+  return r;
 }
 static void close_all(m4 *c) {
   for (int i = 1; i < MAX_FD; i++) close_fd(c, i);
 }
-static hfile get_fd(m4 *c, int f) { return (f > 0 && f < MAX_FD) ? c->fd[f] : 0; }
+
+static int fd_read(m4 *c, int f, u8 *buf, u32 n, u32 *got) {
+  if (c->fd[f]) return hf_read(c->fd[f], buf, n, got);
+  memFile *m = &c->mf[f];
+  u32 k = m->pos < m->len ? m->len - m->pos : 0;
+  if (k > n) k = n;
+  if (k) memcpy(buf, m->data + m->pos, k);
+  m->pos += k;
+  *got = k;
+  return 1;
+}
+static int fd_write(m4 *c, int f, const u8 *p, u32 n) {
+  if (c->fd[f]) return hf_write(c->fd[f], p, n);
+  memFile *m = &c->mf[f];
+  u32 end = m->pos + n;
+  if (!m->write || end > 0x40000) return 0; /* bigger than any disc */
+  if (end > m->cap) {
+    u32 cap = m->cap ? m->cap * 2 : 4096;
+    while (cap < end) cap *= 2;
+    u8 *g = (u8 *)realloc(m->data, cap);
+    if (!g) return 0;
+    m->data = g;
+    m->cap = cap;
+  }
+  if (m->pos > m->len) memset(m->data + m->len, 0, m->pos - m->len);
+  memcpy(m->data + m->pos, p, n);
+  m->pos = end;
+  if (end > m->len) m->len = end;
+  m->dirty = 1;
+  return 1;
+}
+static int fd_seek(m4 *c, int f, u64 pos) {
+  if (c->fd[f]) return hf_seek(c->fd[f], pos);
+  if (pos > 0x40000) return 0;
+  c->mf[f].pos = (u32)pos;
+  return 1;
+}
+static u64 fd_tell(m4 *c, int f) { return c->fd[f] ? hf_tell(c->fd[f]) : c->mf[f].pos; }
+static u64 fd_size(m4 *c, int f) { return c->fd[f] ? hf_size(c->fd[f]) : c->mf[f].len; }
+
+/* Open file 'name' on descriptor f */
+static int open_on(m4 *c, int f, const char *name, int rd, int wr, int disp) {
+  char full[PATHLEN];
+  int exists, isdir;
+  int r = resolve(c, name, NULL, full, &exists, &isdir);
+  if (r != FR_OK) return r;
+  if (c->rDsk) {
+    dskImg *k = dsk_get(c, full);
+    u8 n11[11];
+    fs_name11(c->rInner, n11);
+    if (!k || !k->fs) return FR_NO_FILE;
+    if (!exists && (!wr || disp == D_EXISTING)) return FR_NO_FILE;
+    if (exists && wr && disp == D_NEW) return FR_EXIST;
+    int user = exists ? fs_lookup(k, n11) : 0, ro = 0;
+    if (exists) fs_size(k, user, n11, &ro, NULL);
+    if (ro && wr) return FR_DENIED;
+    memFile *m = &c->mf[f];
+    memset(m, 0, sizeof *m);
+    if (exists && disp != D_CREATE) {
+      if (!(m->data = fs_read(k, user, n11, &m->len))) return FR_INT_ERR;
+      m->cap = m->len;
+    }
+    m->used = 1;
+    m->write = wr;
+    m->dirty = wr && (disp == D_CREATE || !exists); /* a new file is written even if empty */
+    m->user = user;
+    snprintf(m->dsk, sizeof m->dsk, "%s", full);
+    memcpy(m->n11, n11, 11);
+    return FR_OK;
+  }
+  if (exists && isdir) return FR_NO_FILE;
+  hfile h = hf_open(full, rd, wr, disp, &r);
+  if (!h) return r ? r : FR_NO_FILE;
+  c->fd[f] = h;
+  return FR_OK;
+}
 
 static void cmd_open(m4 *c, const u8 *d, u32 n) {
   u8 out[2] = {0xFF, FR_INVALID_PARAMETER};
@@ -1339,38 +1798,28 @@ static void cmd_open(m4 *c, const u8 *d, u32 n) {
     f = (m & FA_WRITE) ? 2 : 1;
     close_fd(c, f);
   } else {
-    for (f = 3; f < MAX_FD && c->fd[f]; f++) ;
+    for (f = 3; f < MAX_FD && fd_ok(c, f); f++) ;
     if (f >= MAX_FD) { out[1] = FR_TOO_MANY_OPEN_FILES; reply(c, C_OPEN, out, 2); return; }
   }
 
-  char full[PATHLEN];
-  int exists, isdir;
-  int r = resolve(c, name, NULL, full, &exists, &isdir);
-  hfile h = 0;
-  if (r == FR_OK && exists && isdir) r = FR_NO_FILE;
-  if (r == FR_OK) h = hf_open(full, rd, wr, disp, &r);
+  int r = open_on(c, f, name, rd, wr, disp);
   /* AMSDOS behaviour: LOAD"NAME" also finds NAME.BAS / NAME.BIN */
-  if (!h && !(m & FA_WRITE) && !strchr(name, '.') && l + 4 < sizeof name) {
+  if (r != FR_OK && !(m & FA_WRITE) && !strchr(name, '.') && l + 4 < sizeof name) {
     static const char *exts[] = {".BAS", ".BIN", "."};
-    for (int i = 0; i < 3 && !h; i++) {
+    for (int i = 0; i < 3 && r != FR_OK; i++) {
       char alt[600];
       snprintf(alt, sizeof alt, "%s%s", name, exts[i]);
-      if (resolve(c, alt, NULL, full, &exists, &isdir) == FR_OK && exists && !isdir) {
-        h = hf_open(full, rd, wr, disp, NULL);
-        if (h) r = FR_OK;
-      }
+      if (open_on(c, f, alt, rd, wr, disp) == FR_OK) r = FR_OK;
     }
   }
-  if (!h) {
-    if (r == FR_OK) r = FR_NO_FILE;
+  if (r != FR_OK) {
     out[0] = 0xFF;
     out[1] = (u8)r;
     logf_(c, "  OPEN '%s' mode %02X -> error %d", name, mode, r);
     reply(c, C_OPEN, out, 2);
     return;
   }
-  if ((m & FA_OPEN_APPEND) == FA_OPEN_APPEND) hf_seek_end(h);
-  c->fd[f] = h;
+  if ((m & FA_OPEN_APPEND) == FA_OPEN_APPEND) fd_seek(c, f, fd_size(c, f));
   out[0] = (u8)f;
   out[1] = FR_OK;
   logf_(c, "  OPEN '%s' mode %02X -> fd %d", name, mode, f);
@@ -1379,14 +1828,14 @@ static void cmd_open(m4 *c, const u8 *d, u32 n) {
 
 static void cmd_read(m4 *c, u16 cmd, const u8 *d, u32 n) {
   u8 *r = R(c);
-  hfile h = n >= 1 ? get_fd(c, d[0]) : 0;
+  int h = n >= 1 && fd_ok(c, d[0]) ? d[0] : 0;
   u32 want = n >= 3 ? (u32)(d[1] | d[2] << 8) : 0;
   if (want > 0x800) want = 0x800;
   u32 got = 0;
   u8 res = FR_OK;
   u32 dataOff = cmd == C_READ2 ? 8 : 4;
   if (!h) res = FR_INVALID_OBJECT;
-  else if (!hf_read(h, r + dataOff, want, &got)) res = FR_DISK_ERR;
+  else if (!fd_read(c, h, r + dataOff, want, &got)) res = FR_DISK_ERR;
   if (got < want) memset(r + dataOff + got, 0, want - got);
   if (cmd == C_READ2) {
     r[3] = res ? res : (got < want ? 20 : 0); /* 20 = EOF reached */
@@ -1399,7 +1848,7 @@ static void cmd_read(m4 *c, u16 cmd, const u8 *d, u32 n) {
 }
 
 static void cmd_write(m4 *c, u16 cmd, const u8 *d, u32 n) {
-  hfile h = n >= 1 ? get_fd(c, d[0]) : 0;
+  int h = n >= 1 && fd_ok(c, d[0]) ? d[0] : 0;
   const u8 *data;
   u32 len;
   if (cmd == C_WRITE2) {
@@ -1412,8 +1861,50 @@ static void cmd_write(m4 *c, u16 cmd, const u8 *d, u32 n) {
   }
   u8 res = FR_OK;
   if (!h) res = FR_INVALID_OBJECT;
-  else if (len && !hf_write(h, data, len)) res = FR_DISK_ERR;
+  else if (len && !fd_write(c, h, data, len)) res = FR_DISK_ERR;
   reply_byte(c, cmd, res);
+}
+
+static void sort_dir(m4 *c) { /* directories first, then by name */
+  for (int i = 1; i < c->dirCount; i++)
+    for (int j = i; j > 0; j--) {
+      m4DirEnt *a = &c->dir[j - 1], *b = &c->dir[j];
+      int sw = (a->isdir != b->isdir) ? b->isdir : ci_cmp(a->name, b->name) > 0;
+      if (!sw) break;
+      m4DirEnt t = *a; *a = *b; *b = t;
+    }
+}
+
+/* The files of a .dsk image matching 'pat' (system files are hidden, as CAT does) */
+static int list_dsk(m4 *c, const char *img, const char *pat) {
+  free(c->dir);
+  c->dir = NULL;
+  c->dirCount = c->dirPos = 0;
+  c->dirValid = 1;
+  dskImg *k = dsk_get(c, img);
+  if (!k || !k->fs || !(c->dir = (m4DirEnt *)calloc(64, sizeof(m4DirEnt)))) return 1;
+  for (int i = 0; i < 64; i++) {
+    u8 *e = fs_dirent(k, i), n11[11];
+    if (!fs_valid(e)) continue;
+    int dup = 0;
+    for (int j = 0; j < i && !dup; j++) {
+      u8 *o = fs_dirent(k, j);
+      dup = fs_valid(o) && o[0] == e[0] && !memcmp(o + 1, e + 1, 11);
+    }
+    if (dup) continue;
+    for (int x = 0; x < 11; x++) n11[x] = e[1 + x] & 0x7F;
+    int ro = 0, sys = 0;
+    u32 size = fs_size(k, e[0], n11, &ro, &sys);
+    m4DirEnt *d = &c->dir[c->dirCount];
+    fs_name_str(e, d->name);
+    if (sys || !wildmatch(pat, d->name)) continue;
+    snprintf(d->sname, sizeof d->sname, "%s", d->name);
+    d->readonly = ro;
+    d->size = size;
+    c->dirCount++;
+  }
+  sort_dir(c);
+  return 1;
 }
 
 static int list_dir(m4 *c, const char *arg) {
@@ -1431,6 +1922,8 @@ static int list_dir(m4 *c, const char *arg) {
   char full[PATHLEN];
   int exists, isdir;
   if (resolve(c, path, NULL, full, &exists, &isdir) != FR_OK || !exists) return 0;
+  if (c->rIsDsk) return list_dsk(c, full, pat);
+  if (c->rDsk) return list_dsk(c, full, c->rInner);
   if (!isdir) { /* a file name: list just that */
     char *s = strrchr(full, SEP);
     if (!s) return 0;
@@ -1466,14 +1959,7 @@ static int list_dir(m4 *c, const char *arg) {
     c->dir[c->dirCount++] = e;
   }
   hd_close(h);
-  /* directories first, then by name */
-  for (int i = 1; i < c->dirCount; i++)
-    for (int j = i; j > 0; j--) {
-      m4DirEnt *a = &c->dir[j - 1], *b = &c->dir[j];
-      int sw = (a->isdir != b->isdir) ? b->isdir : ci_cmp(a->name, b->name) > 0;
-      if (!sw) break;
-      m4DirEnt t = *a; *a = *b; *b = t;
-    }
+  sort_dir(c);
   return 1;
 }
 
@@ -1535,10 +2021,13 @@ static void cmd_cd(m4 *c, const u8 *d, u32 n) {
   u32 l = 0;
   for (u32 i = 0; i < n && d[i] && l < sizeof name - 1; i++) name[l++] = (char)d[i];
   name[l] = 0;
-  char rel[PATHLEN];
+  char rel[PATHLEN], full[PATHLEN];
   int exists, isdir;
-  if (resolve(c, name, rel, NULL, &exists, &isdir) == FR_OK && exists && isdir) {
+  c->dskStale = 1; /* entering or leaving an image: read it again, it may have changed */
+  if (resolve(c, name, rel, full, &exists, &isdir) == FR_OK && exists &&
+      (isdir || (c->rIsDsk && dsk_get(c, full)))) {
     strcpy(c->cwd, rel);
+    c->cwdDsk = c->rIsDsk;
     c->dirValid = 0;
     reply_byte(c, C_CD, 0);
   } else
@@ -1562,7 +2051,28 @@ static void cmd_fstat(m4 *c, const u8 *d, u32 n) {
   int exists, isdir;
   hostEnt e;
   u16 fdate = 0, ftime = 0;
-  if (resolve(c, name, NULL, full, &exists, &isdir) != FR_OK || !exists || !host_stat(full, &e, &fdate, &ftime)) {
+  int r = resolve(c, name, NULL, full, &exists, &isdir);
+  if (r == FR_OK && exists && c->rDsk) { /* a file inside a .dsk */
+    dskImg *k = dsk_get(c, full);
+    u8 n11[11];
+    fs_name11(c->rInner, n11);
+    int ro = 0, sys = 0, user = k ? fs_lookup(k, n11) : -1;
+    if (user >= 0) {
+      u32 size = fs_size(k, user, n11, &ro, &sys);
+      memcpy(out + 1, &size, 4);
+      out[9] = (u8)((ro ? 1 : 0) | (sys ? 2 : 0) | 0x20);
+      char nm[13] = "";
+      for (int x = 0; x < 64; x++) {
+        u8 *de = fs_dirent(k, x);
+        if (fs_is(de, user, n11)) { fs_name_str(de, nm); break; }
+      }
+      snprintf((char *)out + 10, 13, "%s", nm);
+      snprintf((char *)out + 23, 256, "%s", nm);
+      reply(c, C_FSTAT, out, 23 + 256);
+      return;
+    }
+  }
+  if (r != FR_OK || !exists || c->rDsk || !host_stat(full, &e, &fdate, &ftime)) {
     out[0] = FR_NO_FILE;
     reply(c, C_FSTAT, out, 1);
     return;
@@ -1593,16 +2103,77 @@ static void cmd_two_names(m4 *c, u16 cmd, const u8 *d, u32 n) {
   str_arg(d, n, &pos, a, sizeof a);
   str_arg(d, n, &pos, b, sizeof b);
   const char *src = cmd == C_RENAME ? b : a, *dst = cmd == C_RENAME ? a : b;
-  char fs[PATHLEN], fdst[PATHLEN];
-  int es, ed, ds, dd;
+  char fs[PATHLEN], fdst[PATHLEN], sIn[16] = "", dIn[16] = "";
+  int es, ed, ds, dd, sDsk = 0, dDsk = 0;
   int r = resolve(c, src, NULL, fs, &es, &ds);
-  if (r == FR_OK && !es) r = FR_NO_FILE;
+  sDsk = c->rDsk;
+  snprintf(sIn, sizeof sIn, "%s", c->rInner);
+  if (r == FR_OK && (!es || ds)) r = FR_NO_FILE;
+  const char *sname = sDsk ? sIn : strrchr(fs, SEP) ? strrchr(fs, SEP) + 1 : fs;
   if (r == FR_OK) r = resolve(c, dst, NULL, fdst, &ed, &dd);
+  dDsk = c->rDsk;
+  snprintf(dIn, sizeof dIn, "%s", c->rInner);
   if (r == FR_OK && ed && dd) { /* destination is a directory: keep the file name */
-    const char *s = strrchr(fs, SEP);
-    if (s && strlen(fdst) + strlen(s) < PATHLEN) strcat(fdst, s);
+    char srcName[NAMELEN];
+    snprintf(srcName, sizeof srcName, "%s", sname);
+    if (strlen(fdst) + strlen(srcName) + 2 < PATHLEN) {
+      size_t l = strlen(fdst);
+      fdst[l] = SEP;
+      strcpy(fdst + l + 1, srcName);
+    }
+  } else if (r == FR_OK && c->rIsDsk && cmd == C_COPYFILE && !is_dsk_name(sname)) {
+    dDsk = 1; /* copy into a .dsk image */
+    snprintf(dIn, sizeof dIn, "%.15s", sname);
   }
-  if (r == FR_OK) r = cmd == C_RENAME ? host_rename(fs, fdst) : host_copy(fs, fdst);
+  if (r == FR_OK && !sDsk && !dDsk) r = cmd == C_RENAME ? host_rename(fs, fdst) : host_copy(fs, fdst);
+  else if (r == FR_OK && cmd == C_RENAME) { /* inside one image */
+    u8 sn[11], dn[11];
+    dskImg *k = NULL;
+    if (!sDsk || !dDsk || strcmp(fs, fdst) || !fs_name11(dIn, dn)) r = FR_DENIED;
+    else if (!(k = dsk_get(c, fs))) r = FR_DISK_ERR;
+    else if (fs_lookup(k, dn) >= 0) r = FR_EXIST;
+    else {
+      fs_name11(sIn, sn);
+      int user = fs_lookup(k, sn);
+      for (int i = 0; i < 64; i++) {
+        u8 *e = fs_dirent(k, i);
+        if (fs_is(e, user, sn))
+          for (int x = 0; x < 11; x++) e[1 + x] = (u8)((e[1 + x] & 0x80) | dn[x]);
+      }
+      r = dsk_save(c, k, 0, 0);
+    }
+  } else if (r == FR_OK) { /* copy out of or into an image */
+    u8 *data = NULL;
+    u32 len = 0;
+    if (sDsk) {
+      dskImg *k = dsk_get(c, fs);
+      u8 sn[11];
+      fs_name11(sIn, sn);
+      if (k) data = fs_read(k, fs_lookup(k, sn), sn, &len);
+    } else {
+      hfile f = hf_open(fs, 1, 0, D_EXISTING, &r);
+      u64 sz = f ? hf_size(f) : 0;
+      if (f && sz <= 0x40000 && (data = (u8 *)malloc((size_t)sz + 1)) != NULL &&
+          (!hf_read(f, data, (u32)sz, &len) || len != sz)) {
+        free(data);
+        data = NULL;
+      }
+      if (f) hf_close(f);
+    }
+    if (!data) r = r ? r : FR_DISK_ERR;
+    else if (dDsk) {
+      u8 dn[11];
+      r = fs_name11(dIn, dn) ? dsk_put(c, fdst, 0, dn, data, len) : FR_INVALID_NAME;
+    } else {
+      hfile f = hf_open(fdst, 0, 1, D_CREATE, &r);
+      if (f) {
+        r = hf_write(f, data, len) ? FR_OK : FR_DISK_ERR;
+        hf_close(f);
+      }
+    }
+    free(data);
+  }
+  c->dirValid = 0;
   char out[80];
   out[0] = (char)r;
   snprintf(out + 1, sizeof out - 1, "%s", r ? "Error.\r\n" : "");
@@ -1616,11 +2187,116 @@ static void cmd_name_op(m4 *c, u16 cmd, const u8 *d, u32 n) {
   char full[PATHLEN];
   int exists, isdir;
   int r = resolve(c, name, NULL, full, &exists, &isdir);
-  if (r == FR_OK) {
+  if (r == FR_OK && c->rDsk) {
+    dskImg *k = dsk_get(c, full);
+    u8 n11[11];
+    fs_name11(c->rInner, n11);
+    int ro = 0, user = k ? fs_lookup(k, n11) : -1;
+    if (cmd == C_MAKEDIR) r = FR_DENIED; /* no folders inside an image */
+    else if (user < 0) r = FR_NO_FILE;
+    else {
+      fs_size(k, user, n11, &ro, NULL);
+      if (ro) r = FR_DENIED;
+      else {
+        fs_delete(k, user, n11);
+        r = dsk_save(c, k, 0, 0);
+      }
+    }
+  } else if (r == FR_OK) {
     if (cmd == C_MAKEDIR) r = exists ? FR_EXIST : host_mkdir(full);
     else r = !exists ? FR_NO_FILE : host_remove(full, isdir); /* ERASEFILE */
   }
+  c->dirValid = 0;
   reply_byte(c, cmd, (u8)r);
+}
+
+/* ------------------------------------------------------------------ disc sectors */
+/* The image that is the current directory works as drive A (and B) for the BIOS sector
+   commands: track, sector ID, drive [, 512 bytes to write] -> status [, 512 bytes read] */
+static void cmd_sector(m4 *c, u16 cmd, const u8 *d, u32 n) {
+  u8 *r = R(c);
+  int rd = cmd == C_READSECTOR;
+  if (rd) memset(r + 4, 0, 512);
+  u8 st = FR_NOT_READY;
+  dskImg *k = NULL;
+  if (c->cwdDsk) {
+    char full[PATHLEN];
+    join(full, c->root, c->cwd);
+    k = dsk_get(c, full);
+  }
+  if (k && n >= 3) {
+    dskSect *s = dsk_find(k, d[0], 0, d[1]);
+    u32 len = s ? (s->len < 512 ? s->len : 512) : 0;
+    if (!s) st = FR_NO_FILE; /* no such sector */
+    else if (rd) {
+      memcpy(r + 4, k->img + s->off, len);
+      st = FR_OK;
+    } else if (n < 3 + 512) st = FR_INVALID_PARAMETER;
+    else {
+      memcpy(k->img + s->off, d + 3, len);
+      st = (u8)dsk_save(c, k, s->off, len);
+      c->dirValid = 0;
+    }
+  }
+  logf_(c, "  %s track %u sector %02X drive %u -> %u", rd ? "read" : "write", n > 0 ? d[0] : 0, n > 1 ? d[1] : 0, n > 2 ? d[2] : 0, st);
+  r[3] = st;
+  reply(c, cmd, NULL, rd ? 1 + 512 : 1);
+}
+
+/* |DSKX,"image.dsk","folder": copy every file of the image into a folder (made if needed).
+   The ROM shows the reply text and asks again while the status byte is 0, so all the work
+   is done in one call and the status says "finished". BASIC passes RSX arguments last
+   first, so the packet is the folder, then the image. */
+static void cmd_dskext(m4 *c, const u8 *d, u32 n) {
+  char a[600], b[600], msg[2200], img[PATHLEN], dst[PATHLEN];
+  u32 pos = 0;
+  int ml = 0, files = 0, exists, isdir;
+  str_arg(d, n, &pos, b, sizeof b); /* destination folder */
+  str_arg(d, n, &pos, a, sizeof a); /* image */
+  msg[0] = 0;
+  dskImg *k = NULL;
+  if (resolve(c, a, NULL, img, &exists, &isdir) != FR_OK || !exists || !c->rIsDsk || !(k = dsk_get(c, img)) || !k->fs)
+    snprintf(msg, sizeof msg, "Not a .dsk image.\r\n");
+  else if (resolve(c, b, NULL, dst, &exists, &isdir) != FR_OK || c->rDsk || c->rIsDsk || (exists && !isdir) ||
+           (!exists && host_mkdir(dst) != FR_OK))
+    snprintf(msg, sizeof msg, "Bad destination folder.\r\n");
+  else {
+    k = dsk_get(c, img);
+    for (int i = 0; k && i < 64; i++) {
+      u8 *e = fs_dirent(k, i), n11[11];
+      if (!fs_valid(e)) continue;
+      int dup = 0;
+      for (int j = 0; j < i && !dup; j++) {
+        u8 *o = fs_dirent(k, j);
+        dup = fs_valid(o) && o[0] == e[0] && !memcmp(o + 1, e + 1, 11);
+      }
+      if (dup) continue;
+      for (int x = 0; x < 11; x++) n11[x] = e[1 + x] & 0x7F;
+      char nm[13], out[PATHLEN];
+      fs_name_str(e, nm);
+      u32 len = 0;
+      u8 *data = fs_read(k, e[0], n11, &len);
+      int ok = 0;
+      if (data && strlen(dst) + strlen(nm) + 2 < PATHLEN) {
+        join(out, dst, nm);
+        hfile f = hf_open(out, 0, 1, D_CREATE, NULL);
+        if (f) {
+          ok = hf_write(f, data, len);
+          hf_close(f);
+        }
+      }
+      free(data);
+      files += ok;
+      if (ml < (int)sizeof msg - 40) ml += snprintf(msg + ml, sizeof msg - ml, "%s%s\r\n", nm, ok ? "" : " - failed");
+    }
+    snprintf(msg + ml, sizeof msg - ml, "%d files extracted.\r\n", files);
+    c->dirValid = 0;
+  }
+  u8 *r = R(c);
+  r[3] = 1; /* finished */
+  size_t l = strlen(msg);
+  memcpy(r + 4, msg, l + 1);
+  reply(c, C_DSKEXT, NULL, 1 + (u32)l + 1);
 }
 
 /* ------------------------------------------------------------------ network */
@@ -1736,7 +2412,20 @@ static void cmd_httpget(m4 *c, const u8 *d, u32 n) {
   sink k;
   memset(&k, 0, sizeof k);
   k.path = full;
+  u8 n11[11];
+  int inDsk = c->rDsk;
+  if (inDsk) { /* into a .dsk image: download into memory, then store it */
+    if (!fs_name11(c->rInner, n11) || !(k.mem = (u8 *)malloc(0x40000))) {
+      reply_str(c, C_HTTPGET, "Bad file name.\r\n");
+      return;
+    }
+    k.cap = 0x40000;
+  }
   const char *err = host_http_get(host, port, secure, path, &k, emsg, sizeof emsg);
+  if (inDsk) {
+    if (!err && dsk_put(c, full, 0, n11, k.mem, k.total) != FR_OK) err = "Disc full or write error.";
+    free(k.mem);
+  }
   c->dirValid = 0;
   if (err) snprintf(msg, sizeof msg, "%s\r\n", err);
   else if (silent) msg[0] = 0;
@@ -1796,7 +2485,7 @@ static void execute(m4 *c) {
   }
   u8 *r = R(c);
   memset(r, 0, 16);
-  hfile h;
+  int h;
   switch (cmd) {
   case C_OPEN: cmd_open(c, d, n); break;
   case C_READ:
@@ -1804,22 +2493,22 @@ static void execute(m4 *c) {
   case C_WRITE:
   case C_WRITE2: cmd_write(c, cmd, d, n); break;
   case C_CLOSE:
-    if (n >= 1 && get_fd(c, d[0])) { close_fd(c, d[0]); reply_byte(c, cmd, 0); }
+    if (n >= 1 && fd_ok(c, d[0])) reply_byte(c, cmd, (u8)close_fd(c, d[0]));
     else reply_byte(c, cmd, 0xFF);
     break;
   case C_SEEK:
-    h = n >= 1 ? get_fd(c, d[0]) : 0;
+    h = n >= 1 && fd_ok(c, d[0]) ? d[0] : 0;
     if (!h) { reply_byte(c, cmd, FR_INVALID_OBJECT); break; }
-    reply_byte(c, cmd, hf_seek(h, n >= 5 ? (u64)(d[1] | d[2] << 8 | d[3] << 16 | (u32)d[4] << 24) : 0) ? FR_OK : FR_DISK_ERR);
+    reply_byte(c, cmd, fd_seek(c, h, n >= 5 ? (u64)(d[1] | d[2] << 8 | d[3] << 16 | (u32)d[4] << 24) : 0) ? FR_OK : FR_DISK_ERR);
     break;
   case C_EOF:
-    h = n >= 1 ? get_fd(c, d[0]) : 0;
-    reply_byte(c, cmd, (!h || hf_tell(h) >= hf_size(h)) ? 1 : 0);
+    h = n >= 1 && fd_ok(c, d[0]) ? d[0] : 0;
+    reply_byte(c, cmd, (!h || fd_tell(c, h) >= fd_size(c, h)) ? 1 : 0);
     break;
   case C_FTELL:
   case C_FSIZE: {
-    h = n >= 1 ? get_fd(c, d[0]) : 0;
-    u32 x = !h ? 0 : (u32)(cmd == C_FTELL ? hf_tell(h) : hf_size(h));
+    h = n >= 1 && fd_ok(c, d[0]) ? d[0] : 0;
+    u32 x = !h ? 0 : (u32)(cmd == C_FTELL ? fd_tell(c, h) : fd_size(c, h));
     reply(c, cmd, &x, 4);
     break;
   }
@@ -1835,8 +2524,13 @@ static void execute(m4 *c) {
   }
   case C_READDIR: cmd_readdir(c, d, n); break;
   case C_FREE: {
-    char s[64];
-    u64 kk = host_free(c->root) / 1024;
+    char s[64], img[PATHLEN];
+    dskImg *dk = NULL;
+    if (c->cwdDsk) {
+      join(img, c->root, c->cwd);
+      dk = dsk_get(c, img);
+    }
+    u64 kk = dk ? (dk->fs ? fs_free_k(dk) : 0) : host_free(c->root) / 1024;
     u32 k = kk > 0x7FFFFFFF ? 0x7FFFFFFF : (u32)kk;
     snprintf(s, sizeof s, "\r\n%uK free\r\n\r\n", k);
     reply_str(c, cmd, s);
@@ -1898,9 +2592,9 @@ static void execute(m4 *c) {
   case C_UPGRADE: case C_ROMSUPDATE:
     reply_byte(c, cmd, 0);
     break;
-  case C_READSECTOR: case C_WRITESECTOR: case C_FORMATTRACK:
-    reply_byte(c, cmd, FR_NOT_READY); /* no .dsk image mounted */
-    break;
+  case C_READSECTOR: case C_WRITESECTOR: cmd_sector(c, cmd, d, n); break;
+  case C_FORMATTRACK: reply_byte(c, cmd, FR_DENIED); break; /* the ROM does not send it */
+  case C_DSKEXT: cmd_dskext(c, d, n); break;
   case C_SDREAD: case C_SDWRITE: reply_byte(c, cmd, 3); break;
   default:
     logf_(c, "  unsupported command %04X", cmd);
@@ -1933,9 +2627,11 @@ static void m4Reset(void *m, u32 hard) {
   net_close_all(c);
   c->cmdLen = 0;
   c->dirValid = 0;
+  c->dskStale = 1;
   if (hard) {
     memcpy(c->rom, c->image, sizeof c->rom);
     c->cwd[0] = 0;
+    c->cwdDsk = 0;
   }
   logf_(c, "reset (%s)", hard ? "hard" : "soft");
   if (c->prevReset) c->prevReset(m, hard);
@@ -2067,7 +2763,14 @@ EXPORT void m4SetCwd(void *ctx, const char *cwd) {
   char *p = w;
   while (*p == SEP) p++;
   join(full, c->root, p);
-  if (host_isdir(full)) strcpy(c->cwd, p);
+  c->dskStale = 1;
+  if (host_isdir(full)) {
+    strcpy(c->cwd, p);
+    c->cwdDsk = 0;
+  } else if (is_dsk_name(p) && dsk_get(c, full)) { /* inside a .dsk image */
+    strcpy(c->cwd, p);
+    c->cwdDsk = 1;
+  }
 }
 
 /* Change the SD card folder: closes open files and goes back to the root. */
@@ -2080,6 +2783,8 @@ EXPORT int m4SetSd(void *ctx, const char *sdPath) {
   close_all(c);
   strcpy(c->root, w);
   c->cwd[0] = 0;
+  c->cwdDsk = 0;
+  c->dskStale = 1;
   c->dirValid = 0;
   logf_(c, "sd folder now %s", sdPath);
   return 1;

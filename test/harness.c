@@ -128,6 +128,133 @@ static tsock tcp_connect(u16 port) {
 }
 static u16 free_port(void) { u16 p; tsock s = tcp_listen(&p); tclose(s); return p; }
 
+/* ---- .dsk images for the tests: 40 tracks, 9 sectors of 512 bytes, IDs stored interleaved */
+static const int ILV[9] = {0, 5, 1, 6, 2, 7, 3, 8, 4};
+#define DSK_TRK (256 + 9 * 512)
+#define DSK_LEN (256 + 40 * DSK_TRK)
+static u8 dimg[DSK_LEN];
+static int dFirst, dOff, dNextBlk, dNextEnt;
+static u8 *dsk_sector(int track, int id) {
+  for (int p = 0; p < 9; p++)
+    if (dFirst + ILV[p] == id) return dimg + 256 + track * DSK_TRK + 256 + p * 512;
+  return NULL;
+}
+static u8 *dsk_lsec(int L) { return dsk_sector(dOff + L / 9, dFirst + L % 9); }
+static void dsk_new(int ext, int first, int off) {
+  memset(dimg, 0xE5, sizeof dimg);
+  memset(dimg, 0, 256);
+  memcpy(dimg, ext ? "EXTENDED CPC DSK File\r\nDisk-Info\r\n" : "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+  dimg[0x30] = 40; dimg[0x31] = 1;
+  if (ext) for (int t = 0; t < 40; t++) dimg[0x34 + t] = DSK_TRK >> 8;
+  else { dimg[0x32] = DSK_TRK & 0xFF; dimg[0x33] = DSK_TRK >> 8; }
+  for (int t = 0; t < 40; t++) {
+    u8 *ti = dimg + 256 + t * DSK_TRK;
+    memset(ti, 0, 256);
+    memcpy(ti, "Track-Info\r\n", 12);
+    ti[0x10] = (u8)t; ti[0x14] = 2; ti[0x15] = 9; ti[0x16] = 0x4E; ti[0x17] = 0xE5;
+    for (int p = 0; p < 9; p++) {
+      u8 *si = ti + 0x18 + p * 8;
+      si[0] = (u8)t; si[2] = (u8)(first + ILV[p]); si[3] = 2;
+      if (ext) { si[6] = 0; si[7] = 2; }
+      /* every sector starts with its track and ID, so sector reads can be checked */
+      u8 *d = ti + 256 + p * 512;
+      d[0] = (u8)t; d[1] = si[2];
+    }
+  }
+  dFirst = first; dOff = off; dNextBlk = 2; dNextEnt = 0;
+  for (int L = 0; L < 4; L++) memset(dsk_lsec(L), 0xE5, 512); /* empty directory */
+}
+static u8 pat(u32 i) { return (u8)(i * 7 + (i >> 8)); }
+/* add a file (contents pat()) the way AMSDOS lays it out */
+static void dsk_file(int user, const char *n11, u32 len, int sys) {
+  u32 rec = (len + 127) / 128, done = 0;
+  int nblk = (int)((len + 1023) / 1024), nent = nblk ? (nblk + 15) / 16 : 1;
+  for (int x = 0; x < nent; x++) {
+    int i = dNextEnt++;
+    u8 *e = dsk_lsec(i / 16) + (i % 16) * 32;
+    memset(e, 0, 32);
+    e[0] = (u8)user;
+    memcpy(e + 1, n11, 11);
+    if (sys) e[10] |= 0x80;
+    e[12] = (u8)x;
+    e[15] = (u8)(rec - x * 128u > 128 ? 128 : rec - x * 128u);
+    for (int b = 0; b < 16 && done < len; b++) {
+      int blk = dNextBlk++;
+      e[16 + b] = (u8)blk;
+      for (int h = 0; h < 2; h++) {
+        u8 *s = dsk_lsec(blk * 2 + h);
+        for (int k = 0; k < 512; k++, done++) s[k] = done < len ? pat(done) : 0x1A;
+      }
+    }
+  }
+}
+static void dsk_write(const char *path) {
+  FILE *f = fopen(path, "wb");
+  fwrite(dimg, 1, sizeof dimg, f);
+  fclose(f);
+}
+static long file_size(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return -1;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fclose(f);
+  return n;
+}
+static void cd(const char *p) { sendcmd(0x4308, p, (int)strlen(p) + 1); }
+static int open_f(u8 mode, const char *name) {
+  u8 d[300]; d[0] = mode; strcpy((char *)d + 1, name);
+  sendcmd(0x4301, d, (int)strlen(name) + 2);
+  return rd(0xE804) == 0 ? rd(0xE803) : -rd(0xE804);
+}
+static u32 fsize(int fd) { u8 d[] = {(u8)fd}; sendcmd(0x4311, d, 1); return rd(0xE803) | rd(0xE804) << 8 | (u32)rd(0xE805) << 16; }
+static u8 fclose_(int fd) { u8 d[] = {(u8)fd}; sendcmd(0x4304, d, 1); return rd(0xE803); }
+/* read a whole file and compare it with pat() for 'len' bytes */
+static int read_check(int fd, u32 len) {
+  u32 pos = 0;
+  while (pos < len) {
+    u32 n = len - pos > 0x800 ? 0x800 : len - pos;
+    u8 d[] = {(u8)fd, (u8)n, (u8)(n >> 8)};
+    sendcmd(0x4302, d, 3);
+    if (rd(0xE803)) return 0;
+    for (u32 i = 0; i < n; i++)
+      if (rd((u16)(0xE804 + i)) != pat(pos + i)) return 0;
+    pos += n;
+  }
+  return 1;
+}
+static void write_pat(int fd, u32 len) {
+  for (u32 pos = 0; pos < len;) {
+    u32 n = len - pos > 250 ? 250 : len - pos;
+    u8 d[260]; d[0] = (u8)fd;
+    for (u32 i = 0; i < n; i++) d[1 + i] = pat(pos + i);
+    sendcmd(0x4303, d, (int)n + 1);
+    pos += n;
+  }
+}
+/* list the current directory; returns the entries as "NAME    .EXT  nK|..." */
+static int list_cwd(char *out, int max) {
+  int n = 0;
+  out[0] = 0;
+  { u8 d[] = {0}; sendcmd(0x4325, d, 1); }
+  for (int i = 0; i < 70; i++) {
+    sendcmd(0x4306, NULL, 0);
+    if (rd(0xE800) == 2) break;
+    char e[20]; for (int k = 0; k < 17; k++) e[k] = (char)(rd((u16)(0xE803 + k)) & 0x7F); e[17] = 0;
+    if ((int)(strlen(out) + 20) < max) { strcat(out, e); strcat(out, "|"); }
+    n++;
+  }
+  return n;
+}
+static u8 sector(int write, int track, int id, const u8 *data) {
+  u8 d[520]; d[0] = (u8)track; d[1] = (u8)id; d[2] = 0;
+  if (write) memcpy(d + 3, data, 512);
+  u8 p[530]; p[0] = 0; p[1] = write ? 0x0C : 0x0B; p[2] = 0x43; /* size byte unused, as the ROM sends it */
+  memcpy(p + 3, d, write ? 515 : 3);
+  m4send(p, write ? 518 : 6);
+  return rd(0xE803);
+}
+
 int main(int argc, char **argv) {
   const char *dll = argv[1], *rom = argv[2], *sd = argv[3];
   void *h = LIB_OPEN(dll);
@@ -416,6 +543,127 @@ int main(int argc, char **argv) {
     CHECK(rd16(0xE803) == 100, "HTTPGETMEM with size 100 -> %u bytes", rd16(0xE803));
     setNet(ctx, 0, "CPC", "", "");
     CHECK(new_socket() == 0xFF, "no sockets with WiFi off");
+  }
+
+  /* ---- .dsk images */
+  {
+    char p1[600], p2[600], p3[600], p4[600], list[2000];
+    snprintf(p1, sizeof p1, "%s" PSEP "TEST.DSK", sd);
+    snprintf(p2, sizeof p2, "%s" PSEP "TESTX.DSK", sd);
+    snprintf(p3, sizeof p3, "%s" PSEP "NOTDSK.DSK", sd);
+    snprintf(p4, sizeof p4, "%s" PSEP "BIGCOPY.BIN", sd);
+    dsk_new(0, 0xC1, 0); /* Data format, standard .dsk */
+    dsk_file(0, "HELLO   BAS", 300, 0);
+    dsk_file(0, "BIG     BIN", 20000, 0); /* two directory entries */
+    dsk_file(0, "SYS     BIN", 10, 1);    /* system file: hidden from CAT */
+    dsk_file(1, "U1      TXT", 50, 0);    /* user 1 */
+    dsk_write(p1);
+    dsk_new(1, 0x41, 2); /* System format, extended .dsk */
+    dsk_file(0, "GAME    BIN", 5000, 0);
+    dsk_write(p2);
+    { FILE *f = fopen(p3, "wb"); fputs("not a disc image", f); fclose(f); }
+
+    cd("NOTDSK.DSK");
+    CHECK(rd(0xE803) == 0xFF, "CD into a file that is not a .dsk -> FF");
+    cd("HELLO.TXT");
+    CHECK(rd(0xE803) == 0xFF, "CD into HELLO.TXT -> FF");
+    CHECK(sector(0, 0, 0xC1, NULL) == 3, "READSECTOR outside a .dsk -> not ready");
+    CHECK(open_f(1, "/TEST.DSK/BIG.BIN") == 1 && read_check(1, 20000), "a path through an image: /TEST.DSK/BIG.BIN");
+    fclose_(1);
+    cd("test.dsk");
+    CHECK(rd(0xE803) == 0, "CD test.dsk");
+    sendcmd(0x4313, NULL, 0);
+    CHECK(!strcmp(rstr(0xE803), "/TEST.DSK"), "GETPATH = '%s'", rstr(0xE803));
+    int n = list_cwd(list, sizeof list);
+    printf("      %s\n", list);
+    CHECK(n == 3 && strstr(list, "BIG     .BIN  20K") && strstr(list, "HELLO   .BAS   1K") && strstr(list, "U1      .TXT   1K") && !strstr(list, "SYS"),
+          "CAT inside the image: %d files, system file hidden", n);
+    int fd = open_f(1, "BIG.BIN");
+    CHECK(fd == 1 && fsize(1) == 20096, "OPEN BIG.BIN -> size %u (157 records)", fsize(1));
+    CHECK(read_check(1, 20000), "BIG.BIN contents across two directory entries");
+    fclose_(1);
+    fd = open_f(1, "hello");
+    CHECK(fd == 1 && read_check(1, 300), "LOAD\"hello\" finds HELLO.BAS");
+    fclose_(1);
+    CHECK(open_f(1, "SYS.BIN") == 1 && read_check(1, 10), "a system file still opens");
+    fclose_(1);
+    CHECK(open_f(1, "U1.TXT") == 1 && read_check(1, 50), "a user 1 file opens");
+    fclose_(1);
+    CHECK(open_f(1, "NONE.BIN") == -4, "missing file inside the image -> FR_NO_FILE");
+
+    /* sectors */
+    CHECK(sector(0, 0, 0xC1, NULL) == 0 && rd(0xE804) == 0 && !memcmp("HELLO   BAS", (const char *)bank[3] + 0x2805, 11),
+          "READSECTOR track 0 &C1 -> the directory");
+    CHECK(sector(0, 17, 0xC6, NULL) == 0 && rd(0xE804 + 0) == 17 && rd(0xE804 + 1) == 0xC6, "READSECTOR track 17 &C6 (interleaved)");
+    CHECK(sector(0, 17, 0x41, NULL) != 0, "READSECTOR of a missing sector ID -> error");
+    u8 sd512[512];
+    for (int i = 0; i < 512; i++) sd512[i] = (u8)(i ^ 0x5A);
+    CHECK(sector(1, 39, 0xC9, sd512) == 0, "WRITESECTOR track 39 &C9");
+    cd("..");
+    cd("TEST.DSK"); /* read the image again from the host */
+    CHECK(sector(0, 39, 0xC9, NULL) == 0 && rd(0xE804 + 5) == (5 ^ 0x5A) && rd(0xE804 + 511) == (u8)(511 ^ 0x5A) && rd(0xE804 + 300) == (u8)(300 ^ 0x5A),
+          "the written sector is in the .dsk file");
+
+    /* SAVE inside the image */
+    fd = open_f(0x0A, "NEW.BIN");
+    CHECK(fd == 2, "OPENOUT NEW.BIN inside the image -> fd %d", fd);
+    write_pat(2, 3000);
+    CHECK(fclose_(2) == 0, "CLOSE stores it in the image");
+    CHECK(open_f(1, "NEW.BIN") == 1 && fsize(1) == 3072 && read_check(1, 3000), "NEW.BIN reads back (%u bytes)", fsize(1));
+    fclose_(1);
+    sendcmd(0x4309, NULL, 0);
+    CHECK(strstr(rstr(0xE803), "152K free") != NULL, "FREE inside the image ->%s", rstr(0xE803));
+    fd = open_f(0x0A, "NEW.BIN"); /* overwrite with a smaller file */
+    write_pat(2, 100);
+    fclose_(2);
+    CHECK(open_f(1, "NEW.BIN") == 1 && fsize(1) == 128, "overwritten NEW.BIN is 128 bytes");
+    fclose_(1);
+    { u8 d[] = "REN.BIN\0NEW.BIN"; sendcmd(0x430F, d, sizeof d); }
+    CHECK(rd(0xE803) == 0 && open_f(1, "REN.BIN") == 1 && open_f(3 | 0x80, "NEW.BIN") < 0, "RENAME NEW.BIN -> REN.BIN inside the image");
+    fclose_(1);
+    { u8 d[] = "REN.BIN"; sendcmd(0x430E, d, sizeof d); }
+    CHECK(rd(0xE803) == 0 && open_f(1, "REN.BIN") == -4, "ERASE REN.BIN inside the image");
+    { u8 d[] = "SUB"; sendcmd(0x4310, d, sizeof d); }
+    CHECK(rd(0xE803) != 0, "MKDIR inside the image -> error");
+    fd = open_f(0x0A, "HUGE.BIN");
+    write_pat(2, 200000);
+    CHECK(fclose_(2) == 7, "a file bigger than the disc -> FR_DENIED");
+    CHECK(open_f(1, "HUGE.BIN") == -4, "and nothing is stored");
+    { u8 d[] = "BIG.BIN\0/BIGCOPY.BIN"; sendcmd(0x432A, d, sizeof d); }
+    CHECK(rd(0xE803) == 0 && file_size(p4) == 20096, "COPY BIG.BIN out of the image (%ld bytes)", file_size(p4));
+    cd("..");
+    sendcmd(0x4313, NULL, 0);
+    CHECK(!strcmp(rstr(0xE803), "/"), "CD .. leaves the image ('%s')", rstr(0xE803));
+
+    /* extended image, System format, and copying into it */
+    { u8 d[] = "hello.txt\0TESTX.DSK"; sendcmd(0x432A, d, sizeof d); }
+    CHECK(rd(0xE803) == 0, "COPY HELLO.TXT into TESTX.DSK");
+    cd("TESTX.DSK");
+    CHECK(rd(0xE803) == 0, "CD into an extended System-format image");
+    CHECK(open_f(1, "GAME.BIN") == 1 && read_check(1, 5000), "GAME.BIN reads");
+    fclose_(1);
+    CHECK(open_f(1, "HELLO.TXT") == 1 && fsize(1) == 128, "HELLO.TXT is in the image");
+    fclose_(1);
+    CHECK(sector(0, 0, 0x41, NULL) == 0 && rd(0xE804) == 0 && rd(0xE805) == 0x41, "READSECTOR track 0 &41 (reserved track)");
+    cd("/");
+
+    /* |DSKX */
+    { u8 d[] = "DSKOUT\0TEST.DSK"; sendcmd(0x4330, d, sizeof d); } /* as the ROM sends it: folder, then image */
+    CHECK(rd(0xE803) != 0 && strstr(rstr(0xE804), "4 files extracted"), "DSKX -> %s", rstr(0xE804));
+    char o1[600], o2[600];
+    snprintf(o1, sizeof o1, "%s" PSEP "DSKOUT" PSEP "BIG.BIN", sd);
+    CHECK(file_size(o1) == 20096, "DSKX wrote BIG.BIN (%ld bytes)", file_size(o1));
+    static const char *outs_[] = {"BIG.BIN", "HELLO.BAS", "SYS.BIN", "U1.TXT"};
+    for (int i = 0; i < 4; i++) { snprintf(o2, sizeof o2, "%s" PSEP "DSKOUT" PSEP "%s", sd, outs_[i]); RM_FILE(o2); }
+    snprintf(o2, sizeof o2, "%s" PSEP "DSKOUT", sd);
+    RM_DIR(o2);
+
+    /* a hard reset leaves the image */
+    cd("TEST.DSK");
+    (*(mReset *)(machine + O.reset))(machine, 1);
+    sendcmd(0x4313, NULL, 0);
+    CHECK(!strcmp(rstr(0xE803), "/"), "hard reset -> root");
+    RM_FILE(p1); RM_FILE(p2); RM_FILE(p3); RM_FILE(p4);
   }
 
   /* ROMWRITE byte 1 of M4 ROM */

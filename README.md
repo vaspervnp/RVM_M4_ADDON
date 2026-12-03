@@ -168,18 +168,28 @@ When RVM saves a session, the addon stores the board's state in the device entry
 - Turning WiFi off in the Options panel, resetting the CPC, or loading a snapshot closes every socket.
 - Duke's `tcpc.bin` (client) and `tcpserv.bin` (server, port 4660) from the M4 examples work. The CPC can talk to programs on the PC through 127.0.0.1.
 
+**`.dsk` images on the SD card:** a `.dsk` works like a folder. `|CD,"GAME.DSK"` goes into it, and `|CD,".."` comes back out.
+
+- Inside it, `CAT`, `|DIR`, `|LS`, `LOAD`, `RUN`, `SAVE`, `|ERA` and `|REN` work on the files in the image. `|FCP` copies files into or out of an image. Paths can go through an image, as in `RUN"/GAMES/GAME.DSK/LOADER"`.
+- `SAVE` writes into the image and saves the `.dsk` file on the PC straight away. A file that does not fit gives an error, and nothing is written.
+- `|DSKX,"GAME.DSK","FOLDER"` copies every file of an image into a folder and makes the folder if needed.
+- The BIOS sector commands (&84 read sector, &85 write sector) work on the image that is the current directory, through `C_READSECTOR` and `C_WRITESECTOR`. Sectors are found by their ID, wherever they are on the track.
+- Standard (`MV - CPC`) and extended (`EXTENDED CPC DSK`) images are supported. Files use the AMSDOS formats: Data (sectors &C1-&C9), System (&41-&49) and IBM (&01-&08).
+- `CAT` hides system files, as AMSDOS does. They still load. Files of every user number are listed, and a file is opened from user 0 first.
+- A soft reset keeps the current directory. A hard reset (power off and on) goes back to the SD root.
+
 ## Not emulated yet
 
 - **UDP sockets.** Every socket is TCP, whatever type the program asks for.
 - **X-Mem at the same time.** RVM's X-Mem maps its own ROMs over upper ROM 6, so the M4 disappears while an X-Mem is attached. Use one or the other.
-- **`.dsk` images on the SD card.** You cannot `|CD` into a `.dsk`, and there is no `C_READSECTOR`.
+- **`.dsk` details.** Only side A of double-sided images is used. Format track (BIOS &86) is not passed to the board by the ROM, so it does nothing. Images with their own file system (CP/M Plus discs with 2K blocks, ROMDOS, PARADOS) can be entered and read sector by sector, but their files are not listed.
 - `|ROMUP`/`|ROMSET`, which write `m4/romslots.bin`, `|SNA` and the M4 web UI.
 - **Files open while a session is saved.** They are not reopened when the session resumes.
 - **`SAVE"NAME"` without an extension** creates the file `NAME`. Real AMSDOS would add `.BAS` here. `LOAD"NAME"` still finds both.
 
 ## Test
 
-`test/harness.c` loads the native library with a fake RVM machine and sends the same port sequences the ROM sends. It checks mapping, listings, open/read/write, `cd`, the network commands, sockets (client, refused connect, server with bind/listen/accept, the 4-socket limit, DNS) and `|HTTPMEM`, and changing the SD folder. The socket tests use local TCP servers on 127.0.0.1. The `|HTTPGET`, `|HTTPMEM` and DNS tests use example.com, so they need an internet connection.
+`test/harness.c` loads the native library with a fake RVM machine and sends the same port sequences the ROM sends. It checks mapping, listings, open/read/write, `cd`, the network commands, sockets (client, refused connect, server with bind/listen/accept, the 4-socket limit, DNS), `|HTTPMEM`, `.dsk` images (it makes a standard Data-format image and an extended System-format image, then tests `|CD`, `CAT`, reading across directory entries, sector read/write, `SAVE`, `|REN`, `|ERA`, `|FCP`, `|DSKX` and a full disc) and changing the SD folder. The socket tests use local TCP servers on 127.0.0.1. The `|HTTPGET`, `|HTTPMEM` and DNS tests use example.com, so they need an internet connection.
 
 The SD folder must contain `HELLO.TXT` (6 bytes), `NOTEPAD.BIN`, `A long file name.txt` and a `GAMES` folder.
 
