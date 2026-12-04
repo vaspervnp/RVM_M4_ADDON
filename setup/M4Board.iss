@@ -1,14 +1,14 @@
 ; Setup for the M4 Board addon for Retro Virtual Machine 2.x.
-; Build with build-setup.ps1 (or: ISCC.exe /DRom=<path to M4ROM.ROM> M4Board.iss).
+; Build with build-setup.ps1 (or: ISCC.exe M4Board.iss).
+;
+; Building with /DRom=<path to M4ROM.ROM> packs the M4 ROM into the setup (the release setup does).
+; Without it, the setup asks for M4ROM.ROM when it runs (or takes /ROM="<path>" in a silent install).
 ;
 ; RVM 2.x has no installer, so setup looks for RetroVirtualMachine.exe itself (see [Code]):
 ; a running RVM, shortcuts, the folders in RVM's own settings, common folders, then local drives.
 
 #define AppName "M4 Board for Retro Virtual Machine"
-#define AppVer "1.1.0"
-#ifndef Rom
-  #define Rom "G:\Amstrad\1984\roms\M4ROM.ROM"
-#endif
+#define AppVer "1.2.0"
 #define Misc "lua\rvm\machine\amstradcpc\devices\misc"
 
 [Setup]
@@ -43,7 +43,11 @@ Name: machine; Description: "Add an Amstrad CPC 6128 with an M4 Board to RVM's m
 [Files]
 Source: "..\{#Misc}\m4.lua"; DestDir: "{app}\{#Misc}"; Flags: ignoreversion
 Source: "..\build\m4rvm.dll"; DestDir: "{app}\{#Misc}\m4"; Flags: ignoreversion
+#ifdef Rom
 Source: "{#Rom}"; DestDir: "{app}\{#Misc}\m4"; DestName: "M4ROM.ROM"; Flags: ignoreversion
+#else
+Source: "{code:GetRomPath}"; DestDir: "{app}\{#Misc}\m4"; DestName: "M4ROM.ROM"; Flags: external ignoreversion; Check: NeedRomCopy
+#endif
 Source: "m4setup.ps1"; DestDir: "{app}\{#Misc}\m4"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}\{#Misc}\m4"; Flags: ignoreversion
 Source: "..\lua\rvm\machine\amstradcpc\m4\*"; DestDir: "{app}\lua\rvm\machine\amstradcpc\m4"; Flags: ignoreversion recursesubdirs
@@ -70,6 +74,7 @@ const
 var
   FoundDirs: TArrayOfString;
   FoundHow: TArrayOfString;
+  RomPage: TInputFileWizardPage;
 
 function GetDriveType(lpRootPathName: string): UINT;
   external 'GetDriveTypeW@kernel32.dll stdcall';
@@ -258,6 +263,37 @@ begin
     Result := ExpandConstant('{sd}\');
 end;
 
+{ ---- The M4 ROM, picked by the user (unless it is packed into this setup) }
+function InstalledRom: string;
+begin
+  Result := AddBackslash(WizardDirValue) + '{#Misc}\m4\M4ROM.ROM';
+end;
+
+function GetRomPath(Param: string): string;
+begin
+  Result := Trim(RomPage.Values[0]);
+end;
+
+{ No copy when the user keeps the ROM that is already installed }
+function NeedRomCopy: Boolean;
+begin
+  Result := CompareText(ExpandFileName(GetRomPath('')), ExpandFileName(InstalledRom)) <> 0;
+end;
+
+{ An M4 ROM is a 16K background ROM: its first byte is 1 }
+function CheckRom(Path: string): string;
+var
+  S: AnsiString;
+begin
+  Result := '';
+  if (Path = '') or not FileExists(Path) then
+    Result := 'Choose the M4 ROM file (M4ROM.ROM).'
+  else if not LoadStringFromFile(Path, S) then
+    Result := 'Setup cannot read this file:' + #13#10 + Path
+  else if (Length(S) <> 16384) or (Ord(S[1]) <> 1) then
+    Result := 'This is not an M4 ROM (it should be a 16K background ROM):' + #13#10 + Path;
+end;
+
 procedure InitializeWizard;
 var
   I: Integer;
@@ -278,6 +314,15 @@ begin
   end;
   WizardForm.SelectDirLabel.Caption := S;
   Log('RVM detection: ' + S);
+#ifndef Rom
+  RomPage := CreateInputFilePage(wpSelectDir, 'M4 ROM',
+    'Where is the M4 ROM?',
+    'The M4 Board needs its ROM, M4ROM.ROM, which is not included in this setup. It comes with ' +
+    'Duke''s M4 Board firmware download.' + #13#10#13#10 +
+    'Setup copies it into the addon folder.');
+  RomPage.Add('M4 ROM file:', 'ROM files (*.rom)|*.rom|All files|*.*', '.rom');
+  RomPage.Values[0] := ExpandConstant('{param:ROM|}');
+#endif
 end;
 
 function RvmIsRunning: Boolean;
@@ -301,9 +346,34 @@ begin
     end;
 end;
 
+#ifndef Rom
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  { An update keeps the ROM that is already installed, unless the user picks another one }
+  if (CurPageID = RomPage.ID) and (Trim(RomPage.Values[0]) = '') and FileExists(InstalledRom) then
+    RomPage.Values[0] := InstalledRom;
+end;
+#endif
+
 function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Err: string;
 begin
   Result := True;
+#ifndef Rom
+  if CurPageID = RomPage.ID then
+  begin
+    if (Trim(RomPage.Values[0]) = '') and FileExists(InstalledRom) then
+      RomPage.Values[0] := InstalledRom;
+    Err := CheckRom(GetRomPath(''));
+    if Err <> '' then
+    begin
+      SuppressibleMsgBox(Err, mbError, MB_OK, IDOK);
+      Result := False;
+      Exit;
+    end;
+  end;
+#endif
   if CurPageID = wpSelectDir then
   begin
     if not HasRvm(WizardDirValue) then

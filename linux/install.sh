@@ -5,10 +5,14 @@
 #   ./install.sh --uninstall   remove it again
 #
 # Options:
+#   --rom FILE       install this M4 ROM (M4ROM.ROM) instead of the one in the package
 #   --no-machine     do not add an Amstrad CPC 6128 with an M4 to RVM's machine list
 #   --machine-dir D  where that machine and its SD card folder go (default: ~/M4 Board)
 #   --lua-dir D      where RVM's LuaJIT looks for modules (default: /usr/local/share/lua/5.1)
 #   --force          install even if RVM is not found, or while it is running
+#
+# The release package includes the M4 ROM. A package built without it asks for M4ROM.ROM
+# (from Duke's M4 Board firmware download); an update then keeps the ROM already installed.
 #
 # RVM on Linux has no addon folder of its own: its LuaJIT searches the standard module folder
 # /usr/local/share/lua/5.1, so the addon goes there (with sudo). RVM loads the addon at startup
@@ -16,7 +20,7 @@
 # turns M4 machines back into stock CPCs, because RVM cannot open them without the addon.
 set -euo pipefail
 
-VERSION=1.1.0
+VERSION=1.2.0
 REL=rvm/machine/amstradcpc
 ADDON_REL=$REL/devices/misc
 
@@ -25,6 +29,7 @@ machine=1
 force=0
 lua_dir=/usr/local/share/lua/5.1
 machine_dir=
+rom=
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,7 +38,8 @@ while [ $# -gt 0 ]; do
     --force) force=1 ;;
     --lua-dir) lua_dir=${2:?}; shift ;;
     --machine-dir) machine_dir=${2:?}; shift ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --rom) rom=${2:?}; shift ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
@@ -228,7 +234,23 @@ if [ "$action" = install ]; then
   check_closed
   [ -f "$here/lua/$ADDON_REL/m4.lua" ] && [ -f "$here/lua/$ADDON_REL/m4/m4rvm.so" ] ||
     die "the addon files are missing next to install.sh (lua/...)"
-  [ -f "$here/lua/$ADDON_REL/m4/M4ROM.ROM" ] || die "lua/$ADDON_REL/m4/M4ROM.ROM is missing"
+  # The ROM: --rom, else one in the package, else the installed one, else ask
+  packed="$here/lua/$ADDON_REL/m4/M4ROM.ROM"
+  if [ -z "$rom" ]; then
+    if [ -f "$packed" ]; then rom=$packed
+    elif [ -f "$addon/M4ROM.ROM" ]; then rom=$addon/M4ROM.ROM; say "Keeping the installed M4 ROM"
+    elif [ -t 0 ]; then
+      say "The M4 Board needs its ROM, M4ROM.ROM, which is not in this package."
+      say "It comes with Duke's M4 Board firmware download."
+      read -r -e -p "Path to M4ROM.ROM: " rom
+      rom=${rom/#\~/$home}
+    fi
+  fi
+  [ -n "$rom" ] || die "the M4 ROM is needed: run again with --rom /path/to/M4ROM.ROM"
+  [ -f "$rom" ] || die "ROM not found: $rom"
+  [ "$(wc -c < "$rom")" -eq 16384 ] && [ "$(head -c 1 "$rom" | od -An -tu1 | tr -d ' ')" = 1 ] ||
+    die "not an M4 ROM (it should be a 16K background ROM): $rom"
+  rom=$(readlink -f "$rom")
 
   say "Installing into $lua_dir"
   priv "$lua_dir" mkdir -p "$lua_dir"
@@ -236,9 +258,12 @@ if [ "$action" = install ]; then
   while IFS= read -r f; do
     priv "$lua_dir" install -D -m 644 "$here/lua/$f" "$lua_dir/$f"
   done <<< "$files"
+  if [ "$rom" != "$(readlink -f "$addon/M4ROM.ROM" 2>/dev/null || true)" ]; then
+    priv "$addon" install -m 644 "$rom" "$addon/M4ROM.ROM"
+  fi
   priv "$addon" install -m 755 "$self" "$addon/install.sh"
   [ -f "$here/README.md" ] && priv "$addon" install -m 644 "$here/README.md" "$addon/README.md"
-  { printf '%s\n' "$files"; printf '%s\n' "$ADDON_REL/m4/install.sh" "$ADDON_REL/m4/README.md"; } |
+  { printf '%s\n' "$files"; printf '%s\n' "$ADDON_REL/m4/M4ROM.ROM" "$ADDON_REL/m4/install.sh" "$ADDON_REL/m4/README.md"; } | sort -u |
     priv "$manifest" tee "$manifest" >/dev/null
   if [ $machine -eq 1 ]; then register_machine; fi
   say ""

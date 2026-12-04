@@ -16,7 +16,7 @@ The addon has these parts:
 | `.../misc/m4/m4rvm.dll` (Windows) or `m4rvm.so` (Linux) | Native emulation, built from `src/m4rvm.c`. It chains RVM's own C hooks the same way RVM's built-in devices do. |
 | `.../misc/m4/M4ROM.ROM` | The M4 ROM (v2.0.6). |
 
-**The M4 ROM is not in this repository.** Get `M4ROM.ROM` from Duke's M4 Board distribution and pass its path to the build scripts (`build.ps1 -Rom`, `setup\build-setup.ps1 -Rom`, `linux/build-linux.sh <rom>`). They put it into the addon folder and the packages.
+**The M4 ROM is not in this repository, but the release packages include it.** To build them, get `M4ROM.ROM` from Duke's M4 Board firmware download and pass its path to the build scripts. Packages built without it ask for it when they install; an update then keeps the one already installed.
 
 `src/m4rvm.c` keeps everything platform-specific in one "host" section: files and folders, the PC's IP address, and HTTP downloads. Windows uses Win32 and WinINet. Linux uses POSIX calls and libcurl, which is loaded only when `|HTTPGET` runs, so a PC without libcurl just can't download.
 
@@ -29,16 +29,17 @@ The SD card is a folder on your PC, and WiFi uses the PC's internet connection. 
 
 ## Install on Linux
 
-Close RVM, unpack `m4board-rvm-linux-1.1.0.tar.gz`, and run the installer from its folder:
+Close RVM, unpack `m4board-rvm-linux-1.2.0.tar.gz`, and run the installer from its folder:
 
 ```
-tar xzf m4board-rvm-linux-1.1.0.tar.gz
-cd m4board-rvm-linux-1.1.0
+tar xzf m4board-rvm-linux-1.2.0.tar.gz
+cd m4board-rvm-linux-1.2.0
 ./install.sh
 ```
 
 The installer:
 - **Finds RVM.** It looks for a running RVM, then `RetroVirtualMachine` on the `PATH`, then desktop entries (the `.deb` package installs one), then `/opt` and `~/.local/bin`, then an AppImage or unpacked build in your home folder. It stops if it finds none (`--force` installs anyway).
+- **Installs the M4 ROM** from the package. `--rom /path/to/M4ROM.ROM` installs another one.
 - **Installs the addon** into `/usr/local/share/lua/5.1`, which Linux RVM searches. It asks for your `sudo` password for that.
 - **Adds a machine.** It creates `~/M4 Board/Amstrad CPC 6128 M4.rvm` with an SD card folder `~/M4 Board/sd` and adds it to RVM's machine list (`~/.config/Retro Virtual Machine v2.x/machines.lson`). As on Windows, this is what makes **Expansions → M4 Board** show in the menu. It's skipped if RVM already lists a machine with an M4, and `--no-machine` skips it.
 
@@ -54,7 +55,7 @@ It does what the Windows uninstaller does. It removes the machine it created (th
 
 On Linux the default SD card folder, when a machine doesn't set one, is `~/M4 Board/sd`. The addon's own folder is a system folder, so it can't hold the card. `|HTTPGET` needs libcurl (`libcurl4`, installed on almost every desktop Linux).
 
-**Building it:** `linux/build-linux.sh /path/to/M4ROM.ROM` (needs gcc). It builds `m4rvm.so` and writes `dist/m4board-rvm-linux-<version>.tar.gz`.
+**Building it:** `linux/build-linux.sh /path/to/M4ROM.ROM` (needs gcc). It builds `m4rvm.so` and writes `dist/m4board-rvm-linux-<version>.tar.gz` with the ROM in it. Without the ROM argument, the package asks for the ROM when it installs.
 
 **Running Linux RVM under WSL (Windows Subsystem for Linux).** RVM 2.1.20 for Linux crashes on startup when `DESKTOP_SESSION` isn't set, as in WSL. At startup it runs `strlen(getenv("DESKTOP_SESSION"))` without checking for NULL. Starting it with `DESKTOP_SESSION=ubuntu RetroVirtualMachine` gets past that. Under WSLg it then fails to create its OpenGL window (an X error from GLX). On a virtual X display it does run, with software OpenGL:
 
@@ -67,7 +68,7 @@ That's how the Linux addon was tested. The M4 banner, `|DIR`, `RUN"` from the SD
 
 ## Install on Windows
 
-**With the setup.** Close RVM and run `M4Board-RVM-Setup-1.1.0.exe`. It finds RVM by itself and checks these places in order:
+**With the setup.** Close RVM and run `M4Board-RVM-Setup-1.2.0.exe`. It finds RVM by itself and checks these places in order:
 1. A running RVM.
 2. Shortcuts on the desktop and in the Start menu.
 3. The folders in RVM's own settings (its machine list and last-used folder).
@@ -88,7 +89,7 @@ Setup asks you to close RVM first, because RVM rewrites its machine list when it
 
 **Scripted installs:** `/VERYSILENT /CURRENTUSER /DIR="<RVM folder>"`. `/TASKS=""` skips the machine. `/NORVMCHECK` skips the "close RVM" check.
 
-**Building the setup:** `setup\build-setup.ps1 -Rom <path to M4ROM.ROM>` builds the DLL and runs Inno Setup (6 or 7). The result goes to `setup\Output\`. The ROM is packed into the installer.
+**Building the setup:** `setup\build-setup.ps1 -Rom <path to M4ROM.ROM>` builds the DLL and runs Inno Setup (6 or 7). The result goes to `setup\Output\`, with the ROM packed in. Without `-Rom`, the setup gets a page that asks for `M4ROM.ROM` (or `/ROM="<path>"` in a silent install).
 
 **Without the setup.** Run `build.ps1`. It builds the DLL with MSVC and copies the files above into `G:\Amstrad\lua\...`. The parameters are `-RvmDir` and `-Rom`; `-NoInstall` only builds the DLL.
 
