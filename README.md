@@ -2,6 +2,8 @@
 
 This addon emulates the M4 Board, Duke's WiFi/microSD expansion for the Amstrad CPC. It works on the **CPC 464, 664 and 6128** in RVM 2.x, on **Windows and Linux**. Plus models and the GX4000 are not supported.
 
+It works together with the [1MB RAM expansion addon](https://github.com/vaspervnp/RVM_1MB_ADDON) on the same machine.
+
 ## How it works
 
 RVM 2.x has no official plugin API. It is built on LuaJIT, though, and loads each device listed in a machine file with `require(class)`. That lookup searches LuaJIT's standard module folders:
