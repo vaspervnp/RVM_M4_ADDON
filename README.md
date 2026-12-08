@@ -1,6 +1,6 @@
 # M4 Board addon for Retro Virtual Machine 2.x
 
-This addon emulates the M4 Board, Duke's WiFi/microSD expansion for the Amstrad CPC. It works on the **CPC 464, 664 and 6128** in RVM 2.x, on **Windows and Linux**. Plus models and the GX4000 are not supported.
+This addon emulates the M4 Board, Duke's WiFi/microSD expansion for the Amstrad CPC. It works on the **CPC 464, 664 and 6128** in RVM 2.x, on **Windows, Linux and the Raspberry Pi** (64-bit). Plus models and the GX4000 are not supported.
 
 It works together with the [1MB RAM expansion addon](https://github.com/vaspervnp/RVM_1MB_ADDON) and the [SYMBiFACE II addon](https://github.com/vaspervnp/RVM_SYMBiFACEII_ADDON) on the same machine.
 
@@ -29,7 +29,7 @@ The DLL hooks three things:
 
 The SD card is a folder on your PC, and WiFi uses the PC's internet connection. Long file names work. `|DIR` and `CAT` show 8.3 names, and `|LS` shows long names.
 
-## Install on Linux
+## Install on Linux and Raspberry Pi
 
 Close RVM, unpack `m4board-rvm-linux-1.2.0.tar.gz`, and run the installer from its folder:
 
@@ -38,6 +38,8 @@ tar xzf m4board-rvm-linux-1.2.0.tar.gz
 cd m4board-rvm-linux-1.2.0
 ./install.sh
 ```
+
+**Raspberry Pi:** use `m4board-rvm-linux-arm64-1.2.0.tar.gz` instead, with the Linux arm64 version of RVM and a 64-bit Raspberry Pi OS. RVM for the Pi comes as a zip: unpack it in your home folder and make it executable (`chmod +x RetroVirtualMachine`) so that the installer finds it. The Pi package was tested with RVM 2.1.20 arm64 in an ARM emulator (QEMU), not yet on a real Pi.
 
 The installer:
 - **Finds RVM.** It looks for a running RVM, then `RetroVirtualMachine` on the `PATH`, then desktop entries (the `.deb` package installs one), then `/opt` and `~/.local/bin`, then an AppImage or unpacked build in your home folder. It stops if it finds none (`--force` installs anyway).
@@ -57,7 +59,7 @@ It does what the Windows uninstaller does. It removes the machine it created (th
 
 On Linux the default SD card folder, when a machine doesn't set one, is `~/M4 Board/sd`. The addon's own folder is a system folder, so it can't hold the card. `|HTTPGET` needs libcurl (`libcurl4`, installed on almost every desktop Linux).
 
-**Building it:** `linux/build-linux.sh /path/to/M4ROM.ROM` (needs gcc). It builds `m4rvm.so` and writes `dist/m4board-rvm-linux-<version>.tar.gz` with the ROM in it. Without the ROM argument, the package asks for the ROM when it installs.
+**Building it:** `linux/build-linux.sh /path/to/M4ROM.ROM` (needs gcc). It builds `m4rvm.so` and writes `dist/m4board-rvm-linux-<version>.tar.gz` with the ROM in it. Without the ROM argument, the package asks for the ROM when it installs. On a Raspberry Pi the same command builds the arm64 package. To build that one on a PC, use [Zig](https://ziglang.org) as a cross-compiler: `CC="zig cc -target aarch64-linux-gnu.2.28 -s" linux/build-linux.sh /path/to/M4ROM.ROM`.
 
 **Running Linux RVM under WSL (Windows Subsystem for Linux).** RVM 2.1.20 for Linux crashes on startup when `DESKTOP_SESSION` isn't set, as in WSL. At startup it runs `strlen(getenv("DESKTOP_SESSION"))` without checking for NULL. Starting it with `DESKTOP_SESSION=ubuntu RetroVirtualMachine` gets past that. Under WSLg it then fails to create its OpenGL window (an X error from GLX). On a virtual X display it does run, with software OpenGL:
 

@@ -234,6 +234,13 @@ if [ "$action" = install ]; then
   check_closed
   [ -f "$here/lua/$ADDON_REL/m4.lua" ] && [ -f "$here/lua/$ADDON_REL/m4/m4rvm.so" ] ||
     die "the addon files are missing next to install.sh (lua/...)"
+  # The library must be for this CPU, or RVM cannot load it (byte 18 of an ELF file: 3e = x86-64, b7 = ARM64)
+  case "$(uname -m):$(od -An -tx1 -j18 -N1 "$here/lua/$ADDON_REL/m4/m4rvm.so" | tr -d ' ')" in
+    x86_64:3e|aarch64:b7|arm64:b7) ;;
+    x86_64:*) die "this package is for the Raspberry Pi. On this PC use the one without arm64 in its name." ;;
+    aarch64:*|arm64:*) die "this package is for x86-64 PCs. On a Raspberry Pi use the one with arm64 in its name." ;;
+    *) die "this computer's CPU ($(uname -m)) is not supported: RVM and this addon need a 64-bit system." ;;
+  esac
   # The ROM: --rom, else one in the package, else the installed one, else ask
   packed="$here/lua/$ADDON_REL/m4/M4ROM.ROM"
   if [ -z "$rom" ]; then
